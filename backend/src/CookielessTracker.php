@@ -21,6 +21,8 @@ final class CookielessTracker
     private array $trustedProxies;
     private bool $strictOptIn;
     private int $rateLimitPerMin;
+    private string $keyDir;
+    private array $keyCache = [];
 
     public function __construct(
         \PDO $db,
@@ -33,7 +35,8 @@ final class CookielessTracker
         int $keepMonths = 24,
         array $trustedProxies = [],
         bool $strictOptIn = false,
-        int $rateLimitPerMin = 60
+        int $rateLimitPerMin = 60,
+        string $keyDir = ''
     ) {
         $this->db = $db;
         $this->isPg = stripos((string) $db->getAttribute(\PDO::ATTR_DRIVER_NAME), 'pgsql') !== false;
@@ -47,6 +50,7 @@ final class CookielessTracker
         $this->trustedProxies = $trustedProxies;
         $this->strictOptIn = $strictOptIn;
         $this->rateLimitPerMin = max(10, $rateLimitPerMin);
+        $this->keyDir = $keyDir !== '' ? rtrim($keyDir, '/\\') : ($this->logBaseDir . '/keys');
     }
 
     public function trackServerGet(string $requestUri, bool $isHtmlGuest = true): void
@@ -451,11 +455,6 @@ final class CookielessTracker
         if ($ip === '') return;
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
-        if ($this->strictOptIn && !$this->hasStrictConsent()) {
-            $this->agg($day, 'pv', '');
-            $this->agg($day, 'pv', $path);
-            return;
-        }
         $per = 'd' . $day;
         $kD = $this->periodKey($per);
         $grp = $this->botGroup($ua, $hint);
@@ -468,20 +467,79 @@ final class CookielessTracker
         }
     }
 
+    private function guardDir(string $dir, int $mode = 0755): void
+    {
+        if (!is_dir($dir)) @mkdir($dir, $mode, true);
+        if (is_dir($dir)) {
+            if (!is_file($dir . '/index.html')) @file_put_contents($dir . '/index.html', '<!DOCTYPE html><title></title>');
+            if (!is_file($dir . '/.htaccess')) @file_put_contents($dir . '/.htaccess', "Require all denied\n");
+        }
+    }
+
+    private function readKeyFile(string $file): string
+    {
+        $raw = @file_get_contents($file);
+        if ($raw !== false && preg_match('~([0-9a-f]{64})~i', $raw, $m)) {
+            return strtolower($m[1]);
+        }
+        return '';
+    }
+
     private function periodKey(string $per): string
     {
+        if (isset($this->keyCache[$per])) return $this->keyCache[$per];
+        $safePer = preg_replace('~[^a-zA-Z0-9_-]~', '', $per);
+        $file = $this->keyDir !== '' && $safePer !== '' ? ($this->keyDir . '/key-' . $safePer . '.php') : '';
+        if ($file !== '' && is_file($file)) {
+            $k = $this->readKeyFile($file);
+            if (\strlen($k) === 64) return $this->keyCache[$per] = $k;
+        }
         $st = $this->db->prepare('SELECT secret FROM stat_key WHERE per = ?');
         $st->execute([$per]);
-        $k = (string) ($st->fetchColumn() ?: '');
-        if (\strlen($k) === 64) return $k;
-        $new = bin2hex(random_bytes(32));
+        $dbKey = strtolower((string) ($st->fetchColumn() ?: ''));
+        $new = \strlen($dbKey) === 64 ? $dbKey : bin2hex(random_bytes(32));
+        if ($file !== '') {
+            $this->guardDir($this->keyDir, 0700);
+            $fh = @fopen($file, 'c+');
+            if ($fh) {
+                $ok = false;
+                try {
+                    if (@flock($fh, LOCK_EX)) {
+                        $raw = (string) stream_get_contents($fh);
+                        if (preg_match('~([0-9a-f]{64})~i', $raw, $m)) {
+                            $new = strtolower($m[1]);
+                            $ok = true;
+                        } else {
+                            ftruncate($fh, 0);
+                            rewind($fh);
+                            fwrite($fh, "#<?php die('Forbidden.'); ?>\n" . $new . "\n");
+                            fflush($fh);
+                            @chmod($file, 0600);
+                            $ok = true;
+                        }
+                        @flock($fh, LOCK_UN);
+                    }
+                } finally {
+                    fclose($fh);
+                }
+                if ($ok) {
+                    if ($dbKey !== '') {
+                        try { $this->db->prepare('DELETE FROM stat_key WHERE per = ?')->execute([$per]); } catch (\Throwable $e) {}
+                    } else {
+                        try { $this->cleanup(); } catch (\Throwable $e) {}
+                    }
+                    return $this->keyCache[$per] = $new;
+                }
+            }
+        }
+        if (\strlen($dbKey) === 64) return $this->keyCache[$per] = $dbKey;
         try {
             $sql = $this->isPg ? 'INSERT INTO stat_key (per, secret) VALUES (?, ?) ON CONFLICT DO NOTHING' : 'INSERT IGNORE INTO stat_key (per, secret) VALUES (?, ?)';
             $this->db->prepare($sql)->execute([$per, $new]);
             $this->cleanup();
         } catch (\Throwable $e) {}
         $st->execute([$per]);
-        return (string) ($st->fetchColumn() ?: $new);
+        return $this->keyCache[$per] = (string) ($st->fetchColumn() ?: $new);
     }
 
     private function seen(string $h, string $per): bool
@@ -508,6 +566,12 @@ final class CookielessTracker
         $curW = 'w' . (clone $now)->modify('monday this week')->format('Y-m-d');
         $curM = 'm' . $now->format('Y-m');
         $this->db->prepare('DELETE FROM stat_key WHERE per NOT IN (?, ?, ?)')->execute([$curD, $curW, $curM]);
+        if ($this->keyDir !== '' && is_dir($this->keyDir)) {
+            $keep = ['key-' . $curD . '.php', 'key-' . $curW . '.php', 'key-' . $curM . '.php'];
+            foreach (glob($this->keyDir . '/key-*.php') ?: [] as $kf) {
+                if (!\in_array(basename($kf), $keep, true)) @unlink($kf);
+            }
+        }
         $this->db->prepare('DELETE FROM stat_seen WHERE per NOT IN (?, ?, ?)')->execute([$curD, $curW, $curM]);
         $this->db->prepare('DELETE FROM stat_dv WHERE per NOT IN (?, ?)')->execute([$curD, $curM]);
         $this->db->prepare('DELETE FROM stat_dp WHERE per <> ?')->execute([$curD]);
@@ -733,11 +797,7 @@ final class CookielessTracker
     private function ensureSecureLogFile(string $subDir, string $prefix): string
     {
         $dir = $this->logBaseDir . '/' . $subDir;
-        if (!is_dir($dir)) @mkdir($dir, 0755, true);
-        if (is_dir($dir)) {
-            if (!is_file($dir . '/index.html')) @file_put_contents($dir . '/index.html', '<!DOCTYPE html><title></title>');
-            if (!is_file($dir . '/.htaccess')) @file_put_contents($dir . '/.htaccess', "Require all denied\n");
-        }
+        $this->guardDir($dir, 0755);
         $file = $dir . '/' . $prefix . '-' . gmdate('Y-m') . '.php';
         if (!is_file($file)) @file_put_contents($file, "#<?php die('Forbidden.'); ?>\n", LOCK_EX);
         return $file;
