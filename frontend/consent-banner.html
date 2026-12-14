@@ -1,0 +1,21 @@
+<!-- Кнопка в футере для повторного изменения выбора -->
+<button type="button" data-consent-open>Настройки cookie</button>
+
+<!-- Баннер согласия (добавьте перед </body>) -->
+<div class="consent" id="consent" role="region" aria-label="Согласие на cookie" hidden>
+  <p>
+    Мы используем необходимые cookie для работы сайта. Вы можете принять все cookie и внешнюю аналитику,
+    оставить только необходимые или отказаться от всех (данные о визите в браузере не сохраняются).
+    <a href="/cookie">Подробнее о cookie</a>
+  </p>
+  <p class="consent-cur" hidden></p>
+  <div class="consent-act">
+    <button type="button" class="btn sm" data-consent="yes">Принять все</button>
+    <button type="button" class="btn sm ghost" data-consent="essential">Только необходимые</button>
+    <button type="button" class="btn sm ghost" data-consent="none">Отказаться от всех</button>
+  </div>
+  <div class="consent-auto" id="consent-auto" hidden>
+    <span class="consent-prog"><span class="consent-prog-i" id="consent-prog-i"></span></span>
+    <span class="consent-sec">Свернётся через <b id="consent-sec">10</b> с</span>
+  </div>
+</div>

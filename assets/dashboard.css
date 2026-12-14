@@ -1,0 +1,39 @@
+:root{
+  --bg:#f7f6f1;--card:#fff;--ink:#1f2a26;--mut:#66706b;--acc:#4f6b5d;--acc2:#a9bdb2;--lead:#b5553f;--line:#e4e2d8;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;
+  font-size:clamp(15px,min(1vw,1.95svh),56px); /* масштаб для 4K/5K */
+  line-height:1.45;color:var(--ink);background:var(--bg);
+}
+body{margin:0 auto;max-width:100rem;padding:1.6rem clamp(.8rem,3vw,2.67rem) 4rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,28rem),1fr));gap:1.07rem}
+.card{background:var(--card);border-radius:.93rem;padding:1.07rem 1.2rem;box-shadow:0 .067rem .2rem rgba(31,42,38,.08);margin-bottom:1.07rem;min-width:0}
+.tbl-wrap{overflow-x:auto;max-width:100%}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.47rem .53rem;border-bottom:.067rem solid var(--line);vertical-align:top}
+.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* Выжимка и сворачивающиеся секции отчёта */
+.digest{border-left:.27rem solid var(--acc);background:linear-gradient(180deg,#fff,#fcfbf7)}
+.digest-list{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,24rem),1fr));gap:.55rem .9rem}
+.digest-item{display:flex;gap:.55rem;align-items:flex-start;font-size:.93rem;padding:.45rem .6rem;border-radius:.55rem;background:#f7f6f1}
+.digest-item.warn{background:#fdf0ed}
+.sec-fold{margin:1.35rem 0 1.07rem;border:.067rem solid var(--line);border-radius:.93rem;background:rgba(255,255,255,.55);padding:.15rem 1rem .45rem}
+.sec-fold>summary{list-style:none;display:flex;flex-wrap:wrap;justify-content:space-between;padding:.75rem 0;cursor:pointer}
+.sec-fold>summary::-webkit-details-marker{display:none}
+
+/* Алярмы и модальное окно предупреждения */
+.anom-pill{display:inline-flex;align-items:center;gap:.35rem;padding:.35rem .85rem;border-radius:999px;border:.067rem solid #dfb3a9;background:#fdf0ed;color:#922b18;font-weight:600;cursor:pointer}
+.anom-b{display:inline-block;padding:.08rem .48rem;border-radius:999px;background:#fdf0ed;color:#922b18;font-size:.8rem;font-weight:600;white-space:nowrap}
+.anom-dlg{border:0;border-radius:1rem;padding:1.35rem 1.45rem;max-width:34rem;width:min(92vw,34rem);background:var(--card);box-shadow:0 1.2rem 3rem rgba(31,42,38,.26)}
+.anom-dlg::backdrop{background:rgba(31,42,38,.45);backdrop-filter:blur(3px)}
+
+/* Мобильные таблицы без обрезки правых колонок и длинных punycode-доменов/URL */
+@media (max-width:640px){
+  body{padding:1rem .6rem 3.5rem}
+  .card{padding:.85rem .75rem}
+  .sec-fold{padding:.15rem .65rem .45rem}
+  table{font-size:.82rem}
+  th,td{padding:.38rem .28rem}
+  th{font-size:.73rem}
+  th.n{white-space:normal;line-height:1.15}
+  td:first-child{overflow-wrap:anywhere;word-break:break-word}
+}
