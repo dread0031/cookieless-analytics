@@ -34,7 +34,7 @@ final class CookielessTracker
         array $regionCities = [],
         int $keepMonths = 24,
         array $trustedProxies = [],
-        bool $strictOptIn = false,
+        bool $strictOptIn = true,
         int $rateLimitPerMin = 60,
         string $keyDir = ''
     ) {
@@ -129,62 +129,54 @@ final class CookielessTracker
         if ($ip === '' || !$this->hitRateLimit($ip, $type)) {
             return null;
         }
-        if ($this->strictOptIn && $type !== 'optout' && $type !== 'bot' && !$this->hasStrictConsent()) {
-            return null;
-        }
 
-        $now = new \DateTime('now', $this->tz);
-        $day = $now->format('Y-m-d');
-        if ($this->strictOptIn && !$this->hasStrictConsent()) {
-            $this->agg($day, 'pv', '');
-            $this->agg($day, 'pv', $path);
-            return;
-        }
-        $per = 'd' . $day;
-        $kD = $this->periodKey($per);
-        $base = $this->visitorBase($ip, $ua, $in);
-        $hD = $this->hmac($kD, $base);
-        $baseGet = $this->visitorBase($ip, $ua, []);
-        $hGet = $this->hmac($kD, $baseGet);
-        $mon = $now->format('Y-m');
-        $wk = (clone $now)->modify('monday this week')->format('Y-m-d');
-        $hk = $now->format('N') . '|' . $now->format('G');
-
-        if ($type !== 'optout' && $type !== 'v' && $this->isOptedOut($kD, $baseGet)) {
-            return null;
-        }
+        $now        = new \DateTime('now', $this->tz);
+        $day        = $now->format('Y-m-d');
+        $per        = 'd' . $day;
+        $mon        = $now->format('Y-m');
+        $wk         = (clone $now)->modify('monday this week')->format('Y-m-d');
+        $hk         = $now->format('N') . '|' . $now->format('G');
+        $allowBind  = !$this->strictOptIn || $this->hasStrictConsent();
 
         if ($type === 'optout') {
-            $kM = $this->periodKey('m' . $mon);
-            $hM = $this->hmac($kM, $base);
-            $hMg = $this->hmac($kM, $baseGet);
-            $delDv = array_values(array_unique([$hD, $hGet, $hM, $hMg]));
-            $delDp = array_values(array_unique([$hD, $hGet]));
-            $nDv = 0;
-            $nDp = 0;
-            try {
-                $st1 = $this->db->prepare('DELETE FROM stat_dv WHERE h IN (' . implode(',', array_fill(0, count($delDv), '?')) . ')');
-                $st1->execute($delDv);
-                $nDv = $st1->rowCount();
-                $st2 = $this->db->prepare('DELETE FROM stat_dp WHERE h IN (' . implode(',', array_fill(0, count($delDp), '?')) . ')');
-                $st2->execute($delDp);
-                $nDp = $st2->rowCount();
-            } catch (\Throwable $e) {
-            }
-            if ($this->seen($this->hmac($kD, $baseGet . '|opt'), $per)) {
-                $this->agg($day, 'opt', '');
-                $this->agg($day, 'optp', $path);
-                $this->agg($day, 'opth', str_pad((string) $now->format('G'), 2, '0', STR_PAD_LEFT) . ':00');
-            }
+            [$nDv, $nDp] = $this->purgeVisitorBindings($ip, $ua, $in, $now);
+            $this->agg($day, 'opt', '');
+            $this->agg($day, 'optp', $path);
+            $this->agg($day, 'opth', str_pad((string) $now->format('G'), 2, '0', STR_PAD_LEFT) . ':00');
             $code = 'DEL-' . $now->format('Ymd') . '-' . strtoupper(bin2hex(random_bytes(4)));
             $this->logStatDestruction($code, $nDv, $nDp, $path);
             // ВАЖНО: наружу отдаём ТОЛЬКО случайный ключ сверки, без числа удалённых строк!
             return ['ok' => true, 'code' => $code];
         }
 
+        if ($type === 'clear') {
+            [$nDv, $nDp] = $this->purgeVisitorBindings($ip, $ua, $in, $now);
+            if ($nDv + $nDp > 0) {
+                $code = 'CLR-' . $now->format('Ymd') . '-' . strtoupper(bin2hex(random_bytes(4)));
+                $this->logStatDestruction($code, $nDv, $nDp, $path);
+            }
+            return ['ok' => true];
+        }
+
+        $kD      = '';
+        $base    = '';
+        $hD      = '';
+        $baseGet = '';
+        $hGet    = '';
+        if ($allowBind) {
+            $kD      = $this->periodKey($per);
+            $base    = $this->visitorBase($ip, $ua, $in);
+            $hD      = $this->hmac($kD, $base);
+            $baseGet = $this->visitorBase($ip, $ua, []);
+            $hGet    = $this->hmac($kD, $baseGet);
+            if (!$this->strictOptIn && $type !== 'v' && $this->isOptedOut($kD, $baseGet)) {
+                return null;
+            }
+        }
+
         if ($type === 'nf') {
             [$src] = $this->parseSource((string) ($in['r'] ?? ''), (string) ($in['q'] ?? ''));
-            if ($this->seen($this->hmac($kD, $base . '|nf|' . $path), $per)) {
+            if (!$allowBind || $this->seen($this->hmac($kD, $base . '|nf|' . $path), $per)) {
                 $this->agg($day, 'nf', $path);
                 $this->agg($day, 'nfr', $path . '|' . $src);
                 $this->agg($day, 'nfh', str_pad((string) $now->format('G'), 2, '0', STR_PAD_LEFT) . ':00');
@@ -196,7 +188,7 @@ final class CookielessTracker
             $w = (int) ($in['w'] ?? 0);
             $dev = $w <= 0 ? 'unknown' : ($w < 768 ? 'phone' : ($w < 1100 ? 'tablet' : 'desktop'));
             $dd = (int) ($in['d'] ?? -1);
-            if ($dd >= 0 && $dd <= 100 && $this->seen($this->hmac($kD, $base . '|x|' . $path), $per)) {
+            if ($dd >= 0 && $dd <= 100 && (!$allowBind || $this->seen($this->hmac($kD, $base . '|x|' . $path), $per))) {
                 $b = $dd >= 90 ? '100' : ($dd >= 50 ? '50' : ($dd >= 25 ? '25' : '0'));
                 $this->agg($day, 'rd', $path . '|' . $b);
             }
@@ -204,20 +196,20 @@ final class CookielessTracker
             if (is_numeric($dur)) {
                 $dur = (int) round((float) $dur);
                 if ($dur >= 0 && $dur <= 1800) {
-                    if ($this->seen($this->hmac($kD, $base . '|dur|' . $path), $per)) {
+                    if (!$allowBind || $this->seen($this->hmac($kD, $base . '|dur|' . $path), $per)) {
                         $this->agg($day, 'durn', $path);
                         if ($dur > 0) $this->agg($day, 'durs', $path, $dur);
                     }
-                    if ($dur >= 15 && $this->seen($this->hmac($kD, $baseGet . '|eng'), $per)) {
+                    if ($allowBind && $dur >= 15 && $this->seen($this->hmac($kD, $baseGet . '|eng'), $per)) {
                         $this->agg($day, 'eng', '');
                     }
                 }
             }
-            if (!empty($in['ex']) && $this->seen($this->hmac($kD, $base . '|ex|' . $path), $per)) {
+            if (!empty($in['ex']) && (!$allowBind || $this->seen($this->hmac($kD, $base . '|ex|' . $path), $per))) {
                 $this->agg($day, 'ext', $path);
             }
             $limits = ['lcp' => [2500, 4000, 60000], 'inp' => [200, 500, 30000], 'ttfb' => [800, 1800, 60000], 'cls' => [0.1, 0.25, 50]];
-            if ($this->seen($this->hmac($kD, $base . '|wv|' . $path), $per)) {
+            if (!$allowBind || $this->seen($this->hmac($kD, $base . '|wv|' . $path), $per)) {
                 foreach ($limits as $m => [$good, $ni, $max]) {
                     $v = $in[$m] ?? null;
                     if (!is_numeric($v) || $v < 0 || $v > $max) continue;
@@ -234,6 +226,9 @@ final class CookielessTracker
             if (!\in_array($k, self::GOALS, true)) return null;
             $this->agg($day, 'ev', $k);
             $this->agg($day, 'evp', $k . '|' . $path);
+            if (!$allowBind) {
+                return null;
+            }
             if ($this->seen($this->hmac($kD, $base . '|g|' . $k), $per)) $this->agg($day, 'eu', $k);
             if ($this->seen($this->hmac($kD, $baseGet . '|eng'), $per)) $this->agg($day, 'eng', '');
             if (\in_array($k, self::LEADS, true) && $this->seen($this->hmac($kD, $base . '|lead'), $per)) {
@@ -276,27 +271,43 @@ final class CookielessTracker
         }
 
         if ($type !== 'v') return null;
-        try {
-            $this->db->prepare('DELETE FROM stat_seen WHERE h = ?')->execute([$this->hmac($kD, $baseGet . '|opt')]);
-        } catch (\Throwable $e) {
-        }
 
         $w = (int) ($in['w'] ?? 0);
         $dev = $w <= 0 ? 'unknown' : ($w < 768 ? 'phone' : ($w < 1100 ? 'tablet' : 'desktop'));
         [$src, $cmp, $kw] = $this->parseSource((string) ($in['r'] ?? ''), (string) ($in['q'] ?? ''));
         $tzRaw = trim((string) ($in['tz'] ?? ''));
+        [$scr, $dprL] = $this->screenInfo((int) ($in['sw'] ?? 0), (int) ($in['sh'] ?? 0), (float) ($in['dpr'] ?? 0));
+        $isEntryJs    = !isset($in['en']) || (int) $in['en'] === 1;
+        $consentClick = !empty($in['c']);
+
+        if (!$allowBind) {
+            if ($isEntryJs) {
+                if ($tzRaw !== '' && \strlen($tzRaw) <= 64 && preg_match('~^[A-Za-z0-9_/+.-]{2,64}$~', $tzRaw)) $this->agg($day, 'tz', $tzRaw);
+                if ($scr !== '') $this->agg($day, 'scr', $scr);
+                if ($dprL !== '') $this->agg($day, 'dpr', $dprL);
+            }
+            return null;
+        }
+
+        if (!$this->strictOptIn) {
+            try {
+                $this->db->prepare('DELETE FROM stat_seen WHERE h = ?')->execute([$this->hmac($kD, $baseGet . '|opt')]);
+            } catch (\Throwable $e) {
+            }
+        }
         [$country, $city] = $this->geoLookup($ip, $tzRaw);
         $zone = $this->geoZone($country, $city, $tzRaw);
-        if (($country !== '' || $city !== '') && $this->seen($this->hmac($kD, $baseGet . '|geo'), $per)) {
-            if ($country !== '') $this->agg($day, 'geoc', $country);
-            if ($city !== '') $this->agg($day, 'geo', $city);
-        }
-        if ($zone !== '' && $this->seen($this->hmac($kD, $baseGet . '|zone'), $per)) $this->agg($day, 'zone', $zone);
-        if ($tzRaw !== '' && \strlen($tzRaw) <= 64 && preg_match('~^[A-Za-z0-9_/+.-]{2,64}$~', $tzRaw) && $this->seen($this->hmac($kD, $baseGet . '|tz'), $per)) $this->agg($day, 'tz', $tzRaw);
-        [$scr, $dprL] = $this->screenInfo((int) ($in['sw'] ?? 0), (int) ($in['sh'] ?? 0), (float) ($in['dpr'] ?? 0));
-        if ($this->seen($this->hmac($kD, $base . '|scr'), $per)) {
-            if ($scr !== '') $this->agg($day, 'scr', $scr);
-            if ($dprL !== '') $this->agg($day, 'dpr', $dprL);
+        if (!$consentClick) {
+            if (($country !== '' || $city !== '') && $this->seen($this->hmac($kD, $baseGet . '|geo'), $per)) {
+                if ($country !== '') $this->agg($day, 'geoc', $country);
+                if ($city !== '') $this->agg($day, 'geo', $city);
+            }
+            if ($zone !== '' && $this->seen($this->hmac($kD, $baseGet . '|zone'), $per)) $this->agg($day, 'zone', $zone);
+            if ($tzRaw !== '' && \strlen($tzRaw) <= 64 && preg_match('~^[A-Za-z0-9_/+.-]{2,64}$~', $tzRaw) && $this->seen($this->hmac($kD, $baseGet . '|tz'), $per)) $this->agg($day, 'tz', $tzRaw);
+            if ($this->seen($this->hmac($kD, $base . '|scr'), $per)) {
+                if ($scr !== '') $this->agg($day, 'scr', $scr);
+                if ($dprL !== '') $this->agg($day, 'dpr', $dprL);
+            }
         }
         $getWasNew = $this->seen($hGet, $per);
         $scrIsNew = $scr !== '' && $this->seen($hD, $per);
@@ -308,11 +319,17 @@ final class CookielessTracker
             if ($newM) $this->agg($mon . '-01', 'um', '');
             else { $this->agg($day, 'ret', ''); $this->agg($mon . '-01', 'retm', ''); }
             $this->agg($day, 'uv', '');
-            $this->agg($day, 'ent', $path);
-            $this->agg($day, 'src', $src);
-            $this->agg($day, 'dev', $dev);
-            if ($cmp !== '') $this->agg($day, 'cmp', $cmp);
-            if ($kw !== '') $this->agg($day, 'kw', $kw);
+            if ($consentClick && $this->seen($this->hmac($kD, $baseGet . '|p|' . $path), $per)) {
+                $this->agg($day, 'pu', $path);
+                $this->agg($day, 'pvc', '');
+            }
+            if (!$consentClick) {
+                $this->agg($day, 'ent', $path);
+                $this->agg($day, 'src', $src);
+                $this->agg($day, 'dev', $dev);
+                if ($cmp !== '') $this->agg($day, 'cmp', $cmp);
+                if ($kw !== '') $this->agg($day, 'kw', $kw);
+            }
         } else {
             $sr = $this->db->prepare('SELECT ret FROM stat_dv WHERE h = ?');
             $sr->execute([$hGet]);
@@ -353,38 +370,57 @@ final class CookielessTracker
         if ($ip === '') return;
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
-        if ($this->strictOptIn && !$this->hasStrictConsent()) {
-            $this->agg($day, 'pv', '');
-            $this->agg($day, 'pv', $path);
-            return;
-        }
         $per = 'd' . $day;
-        $kD = $this->periodKey($per);
-        $baseGet = $this->visitorBase($ip, $ua, []);
-        if ($this->isOptedOut($kD, $baseGet)) {
-            $this->agg($day, 'pv', '');
-            $this->agg($day, 'pv', $path);
-            return;
-        }
-        $hGet = $this->hmac($kD, $baseGet);
         $mon = $now->format('Y-m');
-        $wk = (clone $now)->modify('monday this week')->format('Y-m-d');
-        $hk = $now->format('N') . '|' . $now->format('G');
+        $wk  = (clone $now)->modify('monday this week')->format('Y-m-d');
+        $hk  = $now->format('N') . '|' . $now->format('G');
+        $allowBind = !$this->strictOptIn || $this->hasStrictConsent();
 
-        $host = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
-        $ref = (string) ($_SERVER['HTTP_REFERER'] ?? '');
+        $host    = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
+        $ref     = (string) ($_SERVER['HTTP_REFERER'] ?? '');
+        $isEntry = true;
         if ($ref !== '') {
             $rh = strtolower((string) parse_url($ref, PHP_URL_HOST) . (parse_url($ref, PHP_URL_PORT) ? ':' . parse_url($ref, PHP_URL_PORT) : ''));
-            if ($rh === '' || $rh === $host) $ref = '';
+            if ($rh !== '' && $rh === $host) { $ref = ''; $isEntry = false; }
+            elseif ($rh === '') { $ref = ''; }
         }
         $qs = (string) ($_SERVER['QUERY_STRING'] ?? '');
         [$src, $cmp, $kw] = $this->parseSource($ref, $qs !== '' ? '?' . $qs : '');
-        [, $os] = $this->browserOs($ua);
-        $dev = $this->visitorDevice($ua, $os, 0, 0);
+        [$br, $os]        = $this->browserOs($ua);
+        $dev              = $this->visitorDevice($ua, $os, 0, 0);
 
         $this->agg($day, 'pv', '');
         $this->agg($day, 'pv', $path);
         if ($this->isLegalPath($path)) $this->agg($day, 'legh', str_pad((string) $now->format('G'), 2, '0', STR_PAD_LEFT) . ':00');
+
+        if (!$allowBind) {
+            if ($isEntry) {
+                $this->agg($day, 'hr', $hk);
+                $this->agg($day, 'ent', $path);
+                $this->agg($day, 'src', $src);
+                $this->agg($day, 'dev', $dev);
+                if ($cmp !== '') $this->agg($day, 'cmp', $cmp);
+                if ($kw !== '') $this->agg($day, 'kw', $kw);
+                $this->agg($day, 'br', $br);
+                $this->agg($day, 'os', $os);
+                [$country, $city] = $this->geoLookup($ip, '');
+                $zone = $this->geoZone($country, $city, '');
+                if ($country !== '') $this->agg($day, 'geoc', $country);
+                if ($city !== '') $this->agg($day, 'geo', $city);
+                if ($zone !== '') $this->agg($day, 'zone', $zone);
+            } elseif ($src !== 'direct') {
+                $this->agg($day, 'src2', $src);
+            }
+            return;
+        }
+
+        $kD      = $this->periodKey($per);
+        $baseGet = $this->visitorBase($ip, $ua, []);
+        if (!$this->strictOptIn && $this->isOptedOut($kD, $baseGet)) {
+            return;
+        }
+        $hGet = $this->hmac($kD, $baseGet);
+        $this->agg($day, 'pvc', '');
         if ($this->seen($this->hmac($kD, $baseGet . '|h|' . $hk), $per)) $this->agg($day, 'hr', $hk);
         $isNewPage = $this->seen($this->hmac($kD, $baseGet . '|p|' . $path), $per);
         if ($isNewPage) {
@@ -402,7 +438,6 @@ final class CookielessTracker
         }
         if ($zone !== '' && $this->seen($this->hmac($kD, $baseGet . '|zone'), $per)) $this->agg($day, 'zone', $zone);
         if ($this->seen($this->hmac($kD, $baseGet . '|br'), $per)) {
-            [$br, $os] = $this->browserOs($ua);
             $this->agg($day, 'br', $br);
             $this->agg($day, 'os', $os);
         }
@@ -655,8 +690,43 @@ final class CookielessTracker
 
     private function hasStrictConsent(): bool
     {
-        $raw = (string) ($_COOKIE['site_consent'] ?? '');
+        $raw = rawurldecode((string) ($_COOKIE['site_consent'] ?? ''));
         return strpos($raw, 'yes|') === 0;
+    }
+
+    private function purgeVisitorBindings(string $ip, string $ua, array $in, \DateTime $now): array
+    {
+        $day     = $now->format('Y-m-d');
+        $mon     = $now->format('Y-m');
+        $wk      = (clone $now)->modify('monday this week')->format('Y-m-d');
+        $kD      = $this->periodKey('d' . $day);
+        $kW      = $this->periodKey('w' . $wk);
+        $kM      = $this->periodKey('m' . $mon);
+        $base    = $this->visitorBase($ip, $ua, $in);
+        $baseGet = $this->visitorBase($ip, $ua, []);
+        $delAll  = array_values(array_unique([
+            $this->hmac($kD, $base),
+            $this->hmac($kD, $baseGet),
+            $this->hmac($kW, $base),
+            $this->hmac($kW, $baseGet),
+            $this->hmac($kM, $base),
+            $this->hmac($kM, $baseGet),
+        ]));
+        $delDp = array_values(array_unique([$delAll[0], $delAll[1]]));
+        $nDv   = 0;
+        $nDp   = 0;
+        try {
+            $st1 = $this->db->prepare('DELETE FROM stat_dv WHERE h IN (' . implode(',', array_fill(0, count($delAll), '?')) . ')');
+            $st1->execute($delAll);
+            $nDv = $st1->rowCount();
+            $st2 = $this->db->prepare('DELETE FROM stat_dp WHERE h IN (' . implode(',', array_fill(0, count($delDp), '?')) . ')');
+            $st2->execute($delDp);
+            $nDp = $st2->rowCount();
+            $st3 = $this->db->prepare('DELETE FROM stat_seen WHERE h IN (' . implode(',', array_fill(0, count($delAll), '?')) . ')');
+            $st3->execute($delAll);
+        } catch (\Throwable $e) {
+        }
+        return [$nDv, $nDp];
     }
 
     private function cleanPath(string $p): string

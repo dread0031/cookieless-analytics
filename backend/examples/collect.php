@@ -25,7 +25,7 @@ $tracker = new CookielessTracker(
     regionCities: [],
     keepMonths: 24,
     trustedProxies: [],    // укажите IP балансировщика/CDN, если используется не-приватный прокси
-    strictOptIn: false,    // true = до согласия «yes» считаются только обезличенные pv
+    strictOptIn: true,     // true (рекомендуется для 152-ФЗ) = до «yes» считаются только обезличенные агрегаты без хешей/связок; false = opt-out режим
     rateLimitPerMin: 60,   // лимит POST-запросов в минуту с одного IP
     keyDir: $storageDir . '/keys' // хранение солей HMAC отдельно от SQL БД (авто-фолбэк в stat_key)
 );

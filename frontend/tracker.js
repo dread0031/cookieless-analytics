@@ -3,7 +3,7 @@
     var cs = d.currentScript;
     var cfg = d.querySelector("script[data-consent-cfg]");
     var U = (cs && cs.getAttribute("data-collect")) || (cfg && cfg.getAttribute("data-collect")) || "/_c/collect";
-    var STRICT = (cs && cs.getAttribute("data-strict") === "1") || (cfg && cfg.getAttribute("data-strict") === "1");
+    var STRICT_BLOCK = (cs && cs.getAttribute("data-strict") === "block") || (cfg && cfg.getAttribute("data-strict") === "block");
     if (cs && cs.parentNode) cs.parentNode.removeChild(cs);
 
     function isOptedOut() {
@@ -15,7 +15,7 @@
       return false;
     }
     if (isOptedOut()) return;
-    if (STRICT && !(w.__getConsent && w.__getConsent() === "yes")) return;
+    if (STRICT_BLOCK && !(w.__getConsent && w.__getConsent() === "yes")) return;
 
     var SC = w.screen || {};
     var IS_404 = false; // поставьте true на шаблоне страницы 404
@@ -45,6 +45,7 @@
     } catch (e) {}
 
     var P = location.pathname;
+    var EN = (!d.referrer || ref !== "") ? 1 : 0;
     var botHint = navigator.webdriver ? "webdriver"
       : (w.__nightmare || w._phantom || w.callPhantom ? "phantom"
       : (w.outerWidth === 0 && w.outerHeight === 0 ? "zero_win" : ""));
@@ -52,7 +53,7 @@
 
     var TZ = "";
     try { TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
-    send({ t: IS_404 ? "nf" : "v", p: P, q: location.search, r: ref, tz: IS_404 ? "" : TZ });
+    send({ t: IS_404 ? "nf" : "v", p: P, q: location.search, r: ref, en: EN, tz: IS_404 ? "" : TZ });
     if (IS_404) return;
 
     var lastGoalAt = {}, visStart = d.visibilityState !== "hidden" ? +new Date : 0, visTotal = 0, isInternal = 0;
@@ -74,7 +75,21 @@
     d.addEventListener("click", function (e) {
       var t = e.target;
       if (!t || !t.closest) return;
+      if (t.closest("[data-consent=yes]")) {
+        setTimeout(function () {
+          if (w.__conSent) return;
+          w.__conSent = 1;
+          send({ t: "v", p: P, q: location.search, r: ref, en: EN, tz: TZ, c: 1 });
+        }, 80);
+        return;
+      }
+      if (t.closest("[data-consent=essential]")) {
+        w.__conSent = 0;
+        send({ t: "clear", p: P });
+        return;
+      }
       if (t.closest("[data-consent=none]")) {
+        w.__conSent = 0;
         // Задержка 80 мс: сначала отрабатывает fetch из контроллера баннера (ставит w.__optSent = 1) и показывает ключ DEL-…
         setTimeout(function () {
           if (w.__optSent) return;
