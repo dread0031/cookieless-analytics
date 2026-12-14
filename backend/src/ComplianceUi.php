@@ -78,6 +78,65 @@ function formatDestrMeta(array $r, callable $e, bool $compact = false): string
         : '<b>' . $cntLabel . '</b>' . ($det !== '' ? '<br><span class="muted">' . $e($det) . '</span>' : '');
 }
 
+function renderGroupedLogDays(array $rows, string $theadHtml, callable $buildRow, \DateTimeZone $tz, callable $e, string $wrapId = ''): string
+{
+    $groups = [];
+    foreach (array_slice($rows, 0, 200) as $r) {
+        $tsStr = (string) ($r['ts'] ?? ($r['ts_utc'] ?? ''));
+        $dayKey = 'unknown';
+        $dayLbl = 'Без даты';
+        $hourKey = '—';
+        $timeFmt = $tsStr;
+        if ($tsStr !== '') {
+            try {
+                $dt = (new \DateTime($tsStr))->setTimezone($tz);
+                $dayKey = $dt->format('Y-m-d');
+                $dayLbl = $dt->format('d.m.Y');
+                $hourKey = $dt->format('H') . ':00';
+                $timeFmt = $dt->format('H:i:s');
+            } catch (\Throwable $ex) {
+            }
+        }
+        [$cellsHtml, $dbDelta] = $buildRow($r, $timeFmt);
+        if (!isset($groups[$dayKey])) {
+            $groups[$dayKey] = ['label' => $dayLbl, 'total' => 0, 'db' => 0, 'hours' => [], 'rows' => []];
+        }
+        $groups[$dayKey]['total']++;
+        $groups[$dayKey]['db'] += (int) $dbDelta;
+        $groups[$dayKey]['hours'][$hourKey] = ($groups[$dayKey]['hours'][$hourKey] ?? 0) + 1;
+        $groups[$dayKey]['rows'][] = ['hr' => $hourKey, 'cells' => $cellsHtml];
+    }
+    if (!$groups) {
+        return '';
+    }
+    $out = '<div class="log-days"' . ($wrapId !== '' ? ' id="' . $e($wrapId) . '"' : '') . '>';
+    $idx = 0;
+    foreach ($groups as $g) {
+        $hrs = $g['hours'];
+        ksort($hrs, SORT_NATURAL);
+        $hrSummary = [];
+        $hrBtns = '<button type="button" class="log-hr is-on" data-hr="">Все <b>' . (int) $g['total'] . '</b></button>';
+        foreach ($hrs as $hk => $hn) {
+            $hrSummary[] = $hk . ' (' . (int) $hn . ')';
+            $hrBtns .= '<button type="button" class="log-hr" data-hr="' . $e($hk) . '">' . $e($hk) . ' <b>' . (int) $hn . '</b></button>';
+        }
+        $n = (int) $g['total'];
+        $recLbl = $n . ' ' . (($n % 10 === 1 && $n % 100 !== 11) ? 'запись' : (($n % 10 >= 2 && $n % 10 <= 4 && ($n % 100 < 12 || $n % 100 > 14)) ? 'записи' : 'записей'));
+        $sumText = $recLbl . ($g['db'] > 0 ? ' · ' . (int) $g['db'] . ' строк БД' : '') . ' · по часам: ' . implode(', ', $hrSummary);
+        $tbody = '';
+        foreach ($g['rows'] as $rowItem) {
+            $tbody .= '<tr data-hr="' . $e($rowItem['hr']) . '">' . $rowItem['cells'] . '</tr>';
+        }
+        $out .= '<details class="log-day"' . ($idx === 0 ? ' open' : '') . '>'
+            . '<summary><span class="log-day-d">' . $e($g['label']) . '</span><span class="log-day-s">' . $e($sumText) . '</span></summary>'
+            . '<div class="log-hrs" role="group" aria-label="Фильтр по часам">' . $hrBtns . '</div>'
+            . '<div class="tbl-wrap"><table class="log-tbl"><thead>' . $theadHtml . '</thead><tbody>' . $tbody . '</tbody></table></div>'
+            . '</details>';
+        $idx++;
+    }
+    return $out . '</div>';
+}
+
 function renderComplianceFold(array $sum, string $actBaseUrl, \DateTimeZone $tz): string
 {
     $e = static fn ($s): string => htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8');
@@ -87,59 +146,57 @@ function renderComplianceFold(array $sum, string $actBaseUrl, \DateTimeZone $tz)
         'distribution' => 'Распространение (публикация)',
     ];
 
-    $cTblRows = '';
-    foreach (array_slice($sum['consent_rows'], 0, 50) as $cr) {
-        $tsStr = (string) ($cr['ts'] ?? '');
-        try {
-            $tsFmt = (new \DateTime($tsStr))->setTimezone($tz)->format('d.m.Y H:i:s');
-        } catch (\Throwable $ex) {
-            $tsFmt = $tsStr;
-        }
-        $fm = (string) ($cr['form'] ?? '');
-        $fmLbl = $fm === 'contact' ? 'Форма связи' : ($fm === 'review' ? 'Отзывы' : $fm);
-        $tags = []; $hInfos = [];
-        $urls = \is_array($cr['doc_url'] ?? null) ? $cr['doc_url'] : [];
-        $hashes = \is_array($cr['doc_hash'] ?? null) ? $cr['doc_hash'] : [];
-        foreach ((array) ($cr['consents'] ?? []) as $cd) {
-            $lbl = $consentLabels[(string) $cd] ?? (string) $cd;
-            $u0 = (string) ($urls[$cd] ?? '');
-            $tags[] = $u0 !== ''
-                ? '<a class="tag" style="text-decoration:none" href="' . $e($u0) . '" target="_blank" rel="noopener">' . $e($lbl) . '</a>'
-                : '<span class="tag">' . $e($lbl) . '</span>';
-            $hv = (string) ($hashes[$cd] ?? '');
-            if ($hv !== '') $hInfos[] = '<span title="' . $e((string) $cd . ': ' . $hv) . '">' . $e(substr($hv, 0, 10)) . '…</span>';
-        }
-        $verHtml = '<code>' . $e($cr['doc_version'] ?? '') . '</code>'
-            . ($hInfos ? '<small>SHA-256: ' . implode(', ', $hInfos) . '</small>' : '');
-        $subj = (string) ($cr['subject_ref'] ?? '');
-        if (!empty($cr['anon'])) $subj .= ($subj !== '' ? ' · ' : '') . 'анонимно';
-        $ipStr = (string) ($cr['ip'] ?? '');
-        $uaStr = (string) ($cr['ua'] ?? '');
-        $cTblRows .= '<tr>'
-            . '<td style="white-space:nowrap">' . $e($tsFmt) . '</td>'
-            . '<td>' . $e($fmLbl) . '</td>'
-            . '<td>' . implode(' ', $tags) . '</td>'
-            . '<td>' . $verHtml . '</td>'
-            . '<td>' . ($subj !== '' ? $e($subj) : '<span class="muted">—</span>') . '</td>'
-            . '<td><code>' . $e($ipStr ?: '—') . '</code>' . ($uaStr !== '' ? '<small>' . $e(mb_substr($uaStr, 0, 64)) . '</small>' : '') . '</td>'
-            . '</tr>';
-    }
+    $cGrouped = renderGroupedLogDays(
+        $sum['consent_rows'],
+        '<tr><th>Время</th><th>Форма</th><th>Данные согласия</th><th>Редакция и хеш</th><th>Субъект / подпись</th><th>IP и браузер</th></tr>',
+        static function (array $cr, string $timeFmt) use ($consentLabels, $e): array {
+            $fm = (string) ($cr['form'] ?? '');
+            $fmLbl = $fm === 'contact' ? 'Форма связи' : ($fm === 'review' ? 'Отзывы' : $fm);
+            $tags = []; $hInfos = [];
+            $urls = \is_array($cr['doc_url'] ?? null) ? $cr['doc_url'] : [];
+            $hashes = \is_array($cr['doc_hash'] ?? null) ? $cr['doc_hash'] : [];
+            foreach ((array) ($cr['consents'] ?? []) as $cd) {
+                $lbl = $consentLabels[(string) $cd] ?? (string) $cd;
+                $u0 = (string) ($urls[$cd] ?? '');
+                $tags[] = $u0 !== ''
+                    ? '<a class="tag" style="text-decoration:none" href="' . $e($u0) . '" target="_blank" rel="noopener">' . $e($lbl) . '</a>'
+                    : '<span class="tag">' . $e($lbl) . '</span>';
+                $hv = (string) ($hashes[$cd] ?? '');
+                if ($hv !== '') $hInfos[] = '<span title="' . $e((string) $cd . ': ' . $hv) . '">' . $e(substr($hv, 0, 10)) . '…</span>';
+            }
+            $verHtml = '<code>' . $e($cr['doc_version'] ?? '') . '</code>'
+                . ($hInfos ? '<small>SHA-256: ' . implode(', ', $hInfos) . '</small>' : '');
+            $subj = (string) ($cr['subject_ref'] ?? '');
+            if (!empty($cr['anon'])) $subj .= ($subj !== '' ? ' · ' : '') . 'анонимно';
+            $ipStr = (string) ($cr['ip'] ?? '');
+            $uaStr = (string) ($cr['ua'] ?? '');
+            $cells = '<td style="white-space:nowrap">' . $e($timeFmt) . '</td>'
+                . '<td>' . $e($fmLbl) . '</td>'
+                . '<td>' . implode(' ', $tags) . '</td>'
+                . '<td>' . $verHtml . '</td>'
+                . '<td>' . ($subj !== '' ? $e($subj) : '<span class="muted">—</span>') . '</td>'
+                . '<td><code>' . $e($ipStr ?: '—') . '</code>' . ($uaStr !== '' ? '<small>' . $e(mb_substr($uaStr, 0, 64)) . '</small>' : '') . '</td>';
+            return [$cells, 0];
+        },
+        $tz,
+        $e,
+        'consent-wrap'
+    );
 
-    $dTblRows = '';
-    foreach (array_slice($sum['destr_rows'], 0, 30) as $dr) {
-        $tsStr = (string) ($dr['ts'] ?? ($dr['ts_utc'] ?? ''));
-        try {
-            $tsFmt = (new \DateTime($tsStr))->setTimezone($tz)->format('d.m.Y H:i:s');
-        } catch (\Throwable $ex) {
-            $tsFmt = $tsStr;
-        }
-        $dTblRows .= '<tr>'
-            . '<td style="white-space:nowrap">' . $e($tsFmt) . '</td>'
-            . '<td>' . $e($dr['subject_category'] ?? '') . '<small>' . $e($dr['pdn_categories'] ?? '') . '</small></td>'
-            . '<td>' . $e($dr['reason'] ?? '') . '<small>' . $e($dr['method'] ?? '') . '</small></td>'
-            . '<td class="n">' . formatDestrMeta($dr, $e, true) . '</td>'
-            . '</tr>';
-    }
+    $dGrouped = renderGroupedLogDays(
+        $sum['destr_rows'],
+        '<tr><th>Время</th><th>Категории субъектов и ПДн</th><th>Основание и способ</th><th class="n">Удалено строк БД / ключ</th></tr>',
+        static function (array $dr, string $timeFmt) use ($e): array {
+            $cells = '<td style="white-space:nowrap">' . $e($timeFmt) . '</td>'
+                . '<td>' . $e($dr['subject_category'] ?? '') . '<small>' . $e($dr['pdn_categories'] ?? '') . '</small></td>'
+                . '<td>' . $e($dr['reason'] ?? '') . '<small>' . $e($dr['method'] ?? '') . '</small></td>'
+                . '<td class="n">' . formatDestrMeta($dr, $e, true) . '</td>';
+            return [$cells, (int) ($dr['count'] ?? 0)];
+        },
+        $tz,
+        $e,
+        'destr-wrap'
+    );
 
     $foldSum = 'согласий: ' . (int) $sum['consent_total']
         . ($sum['consent_latest_ver'] !== '' ? ' (ред. ' . $sum['consent_latest_ver'] . ')' : '')
@@ -151,13 +208,10 @@ function renderComplianceFold(array $sum, string $actBaseUrl, \DateTimeZone $tz)
         . '<p style="margin-bottom:.85rem"><a class="anom-btn" style="text-decoration:none" href="' . $e($actBaseUrl . '?act=1') . '">Открыть Акт и выгрузку № 179 →</a> '
         . '<a class="anom-btn sec" style="text-decoration:none;margin-left:.4rem" href="' . $e($actBaseUrl . '?act=1&fmt=csv') . '">Скачать CSV уничтожения</a></p>'
         . '<h3 style="font-size:1rem;margin:.8rem 0 .45rem">Содержательный журнал согласий (ч. 3 ст. 9 152-ФЗ)</h3>'
-        . ($cTblRows !== ''
-            ? '<div class="tbl-wrap"><table><thead><tr><th>Дата и время</th><th>Форма</th><th>Данные согласия</th><th>Редакция и хеш</th><th>Субъект / подпись</th><th>IP и браузер</th></tr></thead><tbody>' . $cTblRows . '</tbody></table></div>'
-            : '<p class="muted">Записей согласий пока нет.</p>')
+        . ($cGrouped !== '' ? $cGrouped : '<p class="muted">Записей согласий пока нет.</p>')
         . '<details style="margin-top:.85rem"><summary>Журнал уничтожения ПДн и отказов (Приказ РКН № 179, записей: ' . (int) $sum['destr_total'] . ')</summary>'
-        . ($dTblRows !== ''
-            ? '<p style="margin:.55rem 0 .45rem"><input type="search" id="destr-q" placeholder="Поиск по ключу сверки (DEL-…), ID или странице" style="width:min(100%,26rem);padding:.38rem .75rem;border:1px solid var(--line);border-radius:999px;font:inherit"></p>'
-              . '<div class="tbl-wrap"><table id="destr-tbl"><thead><tr><th>Дата и время</th><th>Категории субъектов и ПДн</th><th>Основание и способ</th><th class="n">Удалено строк БД / ключ</th></tr></thead><tbody>' . $dTblRows . '</tbody></table></div>'
+        . ($dGrouped !== ''
+            ? '<p style="margin:.55rem 0 .45rem"><input type="search" id="destr-q" placeholder="Поиск по ключу сверки (DEL-…), ID или странице" style="width:min(100%,26rem);padding:.38rem .75rem;border:1px solid var(--line);border-radius:999px;font:inherit"></p>' . $dGrouped
             : '<p class="muted" style="margin-top:.4rem">Записей об уничтожении пока нет.</p>')
         . '</details></div></div></details>';
 }
