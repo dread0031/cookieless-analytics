@@ -10,8 +10,8 @@
 Если этот файл передаётся ИИ-ассистенту для внедрения на новый сайт, выполнять строго по порядку:
 
 1. **База данных (Раздел 3):** создать 5 таблиц (`stat_key`, `stat_seen`, `stat_agg`, `stat_dv`, `stat_dp`).
-2. **Cookie-баннер + клиентский трекер (Раздел 4):** вставить HTML/CSS/JS баннера и клиентский JS-сниппет трекера перед `</body>`. Проверить связку единого `POST`: кнопка `[data-consent="none"]` выставляет `window.__optSent = 1`, делает `fetch` на `POST /analytics/collect`, гасит 80-мс резервный таймер в сниппете, показывает окно-квитанцию с ключом `DEL-…` и **откладывает** `location.reload()` (если грузилась внешняя метрика) до клика «Понятно и обновить».
-3. **Серверный коллектор (Раздел 5):** подключить `CookielessTracker` на `GET` HTML-ответа (`trackServerGet`) и на эндпоинт `POST /analytics/collect` (`handleCollect`). Обратить внимание: `hit(): ?array` возвращает `['ok' => true, 'code' => $code]` **только** при `optout` (и `return null;` во всех остальных ветках), а `handleCollect(): void` отдаёт `200 JSON` только с полем `code` (без числа удалённых строк `deleted`) или `204`.
+2. **Cookie-баннер + клиентский трекер (Раздел 4):** вставить HTML/CSS/JS баннера и клиентский JS-сниппет трекера перед `</body>`. Проверить связку единого `POST`: кнопка `[data-consent="none"]` выставляет `window.__optSent = 1`, делает `fetch` на нейтральный `POST /_c/collect` (`data-collect`), гасит 80-мс резервный таймер в сниппете, показывает окно-квитанцию с ключом `DEL-…`, **откладывает** `location.reload()` (если грузилась внешняя метрика) до клика «Понятно и обновить», а при сбое сети/блокировке сбрасывает `w.__optSent` и показывает кнопку **«Повторить отправку»**.
+3. **Серверный коллектор (Раздел 5):** подключить `CookielessTracker` на `GET` HTML-ответа (`trackServerGet`) и на эндпоинт `POST /_c/collect` (`handleCollect`). Поддерживаются `$strictOptIn`, `$trustedProxies`, rate-limit (`60 POST/мин`, `12/мин` на `optout`) и фильтрация статических расширений. Обратить внимание: `hit(): ?array` возвращает `['ok' => true, 'code' => $code]` **только** при `optout` (и `return null;` во всех остальных ветках), а `handleCollect(): void` отдаёт `200 JSON` только с полем `code` (без числа удалённых строк `deleted`) или `204`.
 4. **Журналы согласий и уничтожения (Раздел 6):** подключить `logConsent()` к обработчикам форм, а `logStatDestruction()` — к ветке `optout`; включить защищённый каталог `logs/{consent,destruction}/` с `#<?php die('Forbidden.'); ?>`, поиск по ключу `DEL-…` и печатный Акт на 1 лист A4 (`?act=1`).
 5. **Дашборд, визуал и радар алярмов (Раздел 7):** подключить закрытый маршрут отчёта `/admin/stats` (редирект `302` на `/` при истёкшей сессии или для гостей), выжимку периода, мобильный CSS таблиц, раскрывающиеся блоки `<details class="sec-fold">` и модальный поп-ап аномалий `<dialog id="anom-dlg">`.
 6. **Проверить чек-лист граблей (Раздел 8):** убедиться в прохождении `php -l`, отсутствии лишних `return` в `: void` методах, отсутствии дубля `optout`-запроса и отсутствии записи `DEL-…` в браузере.
@@ -170,10 +170,12 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
 > Ключ `DEL-…` отображается **только в DOM** и никогда не пишется в `document.cookie`, `localStorage`, `sessionStorage` или `window.name`. Если ранее была загружена внешняя метрика (`YML === true`), перезагрузка страницы (`location.reload()`) **откладывается** до нажатия кнопки «Понятно и обновить» или `Escape`, чтобы пользователь успел скопировать код.
 
 ```html
-<script data-consent-cfg data-cv="2026-01-01">
+<script data-consent-cfg data-cv="2026-01-01" data-collect="/_c/collect" data-autohide="1" data-strict="0">
 (function (d, w) {
   var S = d.currentScript || d.querySelector("script[data-consent-cfg]");
   var CV = (S && S.getAttribute("data-cv")) || "2026-01-01";
+  var COLLECT_URL = (S && S.getAttribute("data-collect")) || "/_c/collect";
+  var AUTO_HIDE = !S || S.getAttribute("data-autohide") !== "0";
   var CVB = CV + ".2", K = "site_consent", WN = "consent=none|", CA_SK = "site_ca_min", TTL = 365 * 864e5;
   var YML = false; // поставьте true, когда подключена сторонняя метрика (например, при выборе yes)
 
@@ -216,12 +218,12 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
     // Здесь подключайте сторонние счётчики (если есть), только после выбора "yes"
   }
 
-  // Строго один POST optout: флаг w.__optSent подавляет 80мс-резервный вызов внутри сниппета
+  // Строго один POST optout: при ошибке сети/блокировке сбрасывает флаг и честно сообщает cb("", true)
   function sendOptOut(cb) {
     if (w.__optSent) return;
     w.__optSent = 1;
     try {
-      var u = "/analytics/collect", sc = w.screen || {};
+      var u = COLLECT_URL, sc = w.screen || {};
       var ob = JSON.stringify({
         t: "optout",
         p: w.location.pathname || "/",
@@ -232,13 +234,26 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
       });
       if (w.fetch) {
         fetch(u, { method: "POST", body: ob, keepalive: true, credentials: "same-origin", headers: { "Content-Type": "text/plain" } })
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (j) { cb && cb(j && j.code ? String(j.code) : ""); }, function () { cb && cb(""); });
+          .then(function (r) {
+            if (!r.ok) { w.__optSent = 0; return null; }
+            return r.json().catch(function () { return null; });
+          })
+          .then(function (j) {
+            if (j && j.ok && j.code) { cb && cb(String(j.code), false); }
+            else { w.__optSent = 0; cb && cb("", true); }
+          }, function () {
+            w.__optSent = 0;
+            cb && cb("", true);
+          });
         return;
       }
-      if (navigator.sendBeacon) navigator.sendBeacon(u, new Blob([ob], { type: "text/plain" }));
+      if (navigator.sendBeacon && navigator.sendBeacon(u, new Blob([ob], { type: "text/plain" }))) {
+        cb && cb("", false);
+        return;
+      }
     } catch (e) {}
-    cb && cb("");
+    w.__optSent = 0;
+    cb && cb("", true);
   }
 
   function syncUi(v) {
@@ -309,12 +324,12 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
       c.appendChild(rcptEl);
     }
     rcptEl.innerHTML =
-      '<p><b>Отказ от всех cookie и связывания визита применён.</b> Записи браузера очищены, запрос на удаление связок отправлен на сервер.</p>' +
+      '<p id="consent-rcpt-status"><b>Отказ от всех cookie применён.</b> Записи браузера очищены, отправляем сигнал удаления связок на сервер…</p>' +
       '<div class="consent-rcpt-row"><span>Ключ сверки:</span><code class="consent-rcpt-code" id="consent-rcpt-code">формируется…</code><button type="button" class="btn sm" id="consent-rcpt-cp" disabled>Скопировать</button></div>' +
       '<p class="consent-rcpt-warn">Внимание: этот код <b>не сохраняется</b> в вашем браузере (ни в cookie, ни в хранилище). Скопируйте его сейчас, если он нужен для сверки по 152-ФЗ; после закрытия окна он пропадёт.</p>' +
-      '<div class="consent-rcpt-act"><button type="button" class="btn sm" id="consent-rcpt-done">' + (rcptReload ? "Понятно и обновить" : "Понятно") + "</button></div>";
+      '<div class="consent-rcpt-act"><button type="button" class="btn sm ghost" id="consent-rcpt-retry" hidden>Повторить отправку</button><button type="button" class="btn sm" id="consent-rcpt-done">' + (rcptReload ? "Понятно и обновить" : "Понятно") + "</button></div>";
     rcptEl.hidden = false; c.hidden = false;
-    var cp = d.getElementById("consent-rcpt-cp"), dn = d.getElementById("consent-rcpt-done");
+    var cp = d.getElementById("consent-rcpt-cp"), rt = d.getElementById("consent-rcpt-retry"), dn = d.getElementById("consent-rcpt-done");
     if (cp) cp.onclick = function () {
       var x = d.getElementById("consent-rcpt-code"); if (!x) return;
       var val = x.textContent;
@@ -322,18 +337,40 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
       if (navigator.clipboard) navigator.clipboard.writeText(val).then(ok, function () {});
       else { var ta = d.createElement("textarea"); ta.value = val; d.body.appendChild(ta); ta.select(); try { d.execCommand("copy"); ok(); } catch (_) {} ta.remove(); }
     };
+    if (rt) rt.onclick = function () {
+      var st = d.getElementById("consent-rcpt-status"), el = d.getElementById("consent-rcpt-code");
+      rt.disabled = true;
+      if (st) st.innerHTML = "<b>Повторная отправка сигнала удаления на сервер…</b>";
+      if (el) el.textContent = "формируется…";
+      w.__optSent = 0;
+      sendOptOut(function (code, isErr) { rt.disabled = false; cSetRcptCode(code, isErr); });
+    };
     if (dn) { dn.onclick = cFinishRcpt; dn.focus(); }
   }
-  function cSetRcptCode(code) {
+  function cSetRcptCode(code, isErr) {
     if (!rcptEl) return;
-    var el = d.getElementById("consent-rcpt-code"), cp = d.getElementById("consent-rcpt-cp");
-    if (code) { if (el) el.textContent = code; if (cp) cp.disabled = false; }
-    else { if (el) el.textContent = "удаление выполнено без выдачи кода"; if (cp) cp.hidden = true; }
+    var st = d.getElementById("consent-rcpt-status"), el = d.getElementById("consent-rcpt-code"), cp = d.getElementById("consent-rcpt-cp"), rt = d.getElementById("consent-rcpt-retry");
+    if (code) {
+      if (st) st.innerHTML = "<b>Отказ от всех cookie и связывания визита применён.</b> Записи браузера очищены, связки визита удалены на сервере.";
+      if (el) el.textContent = code;
+      if (cp) { cp.hidden = false; cp.disabled = false; }
+      if (rt) rt.hidden = true;
+    } else if (isErr) {
+      if (st) st.innerHTML = "<b>Записи браузера очищены, но сервер не подтвердил удаление.</b> Возможен сбой сети или блокировка запроса расширением браузера.";
+      if (el) el.textContent = "нет ответа сервера";
+      if (cp) cp.hidden = true;
+      if (rt) rt.hidden = false;
+    } else {
+      if (st) st.innerHTML = "<b>Отказ от всех cookie и связывания визита применён.</b> Сигнал удаления отправлен на сервер.";
+      if (el) el.textContent = "отправлено (без ответа браузера)";
+      if (cp) cp.hidden = true;
+      if (rt) rt.hidden = true;
+    }
   }
 
   var cur = rc(); syncUi(cur);
   if (cur === "yes") loadThirdPartyMetrics();
-  else { if (cur === "none") dropAll(); if (!cur && !caMin() && c) { c.hidden = false; caStart(); } }
+  else { if (cur === "none") dropAll(); if (!cur && !caMin() && c) { c.hidden = false; if (AUTO_HIDE) caStart(); } }
 
   if (c) {
     c.addEventListener("mouseenter", function () { caHover = true; });
@@ -384,6 +421,9 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
 (function (d, w) {
   try {
     var cs = d.currentScript;
+    var cfg = d.querySelector("script[data-consent-cfg]");
+    var U = (cs && cs.getAttribute("data-collect")) || (cfg && cfg.getAttribute("data-collect")) || "/_c/collect";
+    var STRICT = (cs && cs.getAttribute("data-strict") === "1") || (cfg && cfg.getAttribute("data-strict") === "1");
     if (cs && cs.parentNode) cs.parentNode.removeChild(cs);
 
     function isOptedOut() {
@@ -395,8 +435,9 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
       return false;
     }
     if (isOptedOut()) return;
+    if (STRICT && !(w.__getConsent && w.__getConsent() === "yes")) return;
 
-    var U = "/analytics/collect", SC = w.screen || {};
+    var SC = w.screen || {};
     var IS_404 = false; // поставьте true на шаблоне страницы 404
 
     function send(o) {
@@ -460,10 +501,13 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
           w.__optSent = 1;
           try {
             var ob = JSON.stringify({ t: "optout", p: P, w: w.innerWidth || 0, sw: SC.width || 0, sh: SC.height || 0, dpr: Math.round((w.devicePixelRatio || 1) * 10) / 10 });
-            if (!navigator.sendBeacon || !navigator.sendBeacon(U, new Blob([ob], { type: "text/plain" }))) {
-              fetch(U, { method: "POST", body: ob, keepalive: true, credentials: "same-origin", headers: { "Content-Type": "text/plain" } });
+            if (w.fetch) {
+              fetch(U, { method: "POST", body: ob, keepalive: true, credentials: "same-origin", headers: { "Content-Type": "text/plain" } })
+                .then(function (r) { if (!r.ok) w.__optSent = 0; }, function () { w.__optSent = 0; });
+            } else if (!navigator.sendBeacon || !navigator.sendBeacon(U, new Blob([ob], { type: "text/plain" }))) {
+              w.__optSent = 0;
             }
-          } catch (er) {}
+          } catch (er) { w.__optSent = 0; }
         }, 80);
         return;
       }
@@ -538,7 +582,7 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
 
 Ниже — полный самодостаточный класс `CookielessTracker` (привязан только к `\PDO` и журнальному каталогу `$logDir`). Включает:
 - `trackServerGet($requestUri, $isGuest)` — вызывать на HTML `GET`;
-- `handleCollect($isGuest)` — вызывать на `POST /analytics/collect` (отдаёт `200 JSON` только с ключом `code` на `optout` и `204` на все остальные сигналы);
+- `handleCollect($isGuest)` — вызывать на `POST /_c/collect` (отдаёт `200 JSON` только с ключом `code` на `optout` и `204` на все остальные сигналы);
 - `logConsent(...)` — запись согласия при отправке форм;
 - `logStatDestruction(...)` и `logBatchDestruction(...)` — запись акта уничтожения (без IP/ПДн для `stat_optout`).
 
@@ -563,6 +607,9 @@ final class CookielessTracker
     private string $homeTz;
     private array $regionCities;
     private int $keepMonths;
+    private array $trustedProxies;
+    private bool $strictOptIn;
+    private int $rateLimitPerMin;
 
     public function __construct(
         \PDO $db,
@@ -572,7 +619,10 @@ final class CookielessTracker
         string $homeCity = 'Москва',
         string $homeTz = 'Europe/Moscow',
         array $regionCities = [],
-        int $keepMonths = 24
+        int $keepMonths = 24,
+        array $trustedProxies = [],
+        bool $strictOptIn = false,
+        int $rateLimitPerMin = 60
     ) {
         $this->db = $db;
         $this->isPg = stripos((string) $db->getAttribute(\PDO::ATTR_DRIVER_NAME), 'pgsql') !== false;
@@ -583,6 +633,9 @@ final class CookielessTracker
         $this->homeTz = $homeTz;
         $this->regionCities = $regionCities;
         $this->keepMonths = max(1, $keepMonths);
+        $this->trustedProxies = $trustedProxies;
+        $this->strictOptIn = $strictOptIn;
+        $this->rateLimitPerMin = max(10, $rateLimitPerMin);
     }
 
     public function trackServerGet(string $requestUri, bool $isHtmlGuest = true): void
@@ -655,12 +708,20 @@ final class CookielessTracker
             return null;
         }
         $ip = $this->clientIp();
-        if ($ip === '') {
+        if ($ip === '' || !$this->hitRateLimit($ip, $type)) {
+            return null;
+        }
+        if ($this->strictOptIn && $type !== 'optout' && $type !== 'bot' && !$this->hasStrictConsent()) {
             return null;
         }
 
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
+        if ($this->strictOptIn && !$this->hasStrictConsent()) {
+            $this->agg($day, 'pv', '');
+            $this->agg($day, 'pv', $path);
+            return;
+        }
         $per = 'd' . $day;
         $kD = $this->periodKey($per);
         $base = $this->visitorBase($ip, $ua, $in);
@@ -738,12 +799,14 @@ final class CookielessTracker
                 $this->agg($day, 'ext', $path);
             }
             $limits = ['lcp' => [2500, 4000, 60000], 'inp' => [200, 500, 30000], 'ttfb' => [800, 1800, 60000], 'cls' => [0.1, 0.25, 50]];
-            foreach ($limits as $m => [$good, $ni, $max]) {
-                $v = $in[$m] ?? null;
-                if (!is_numeric($v) || $v < 0 || $v > $max) continue;
-                $b = ((float) $v) <= $good ? 'g' : (((float) $v) <= $ni ? 'n' : 'p');
-                $this->agg($day, 'wv', $m . '|' . $dev . '|' . $b);
-                if ($b === 'p' && \in_array($m, ['lcp', 'inp'], true)) $this->agg($day, 'wvp', $m . '|' . $path);
+            if ($this->seen($this->hmac($kD, $base . '|wv|' . $path), $per)) {
+                foreach ($limits as $m => [$good, $ni, $max]) {
+                    $v = $in[$m] ?? null;
+                    if (!is_numeric($v) || $v < 0 || $v > $max) continue;
+                    $b = ((float) $v) <= $good ? 'g' : (((float) $v) <= $ni ? 'n' : 'p');
+                    $this->agg($day, 'wv', $m . '|' . $dev . '|' . $b);
+                    if ($b === 'p' && \in_array($m, ['lcp', 'inp'], true)) $this->agg($day, 'wvp', $m . '|' . $path);
+                }
             }
             return null;
         }
@@ -811,7 +874,7 @@ final class CookielessTracker
             if ($city !== '') $this->agg($day, 'geo', $city);
         }
         if ($zone !== '' && $this->seen($this->hmac($kD, $baseGet . '|zone'), $per)) $this->agg($day, 'zone', $zone);
-        if ($tzRaw !== '' && preg_match('~^[A-Za-z0-9_/+.-]{2,64}$~', $tzRaw) && $this->seen($this->hmac($kD, $baseGet . '|tz'), $per)) $this->agg($day, 'tz', $tzRaw);
+        if ($tzRaw !== '' && \strlen($tzRaw) <= 64 && preg_match('~^[A-Za-z0-9_/+.-]{2,64}$~', $tzRaw) && $this->seen($this->hmac($kD, $baseGet . '|tz'), $per)) $this->agg($day, 'tz', $tzRaw);
         [$scr, $dprL] = $this->screenInfo((int) ($in['sw'] ?? 0), (int) ($in['sh'] ?? 0), (float) ($in['dpr'] ?? 0));
         if ($this->seen($this->hmac($kD, $base . '|scr'), $per)) {
             if ($scr !== '') $this->agg($day, 'scr', $scr);
@@ -872,6 +935,11 @@ final class CookielessTracker
         if ($ip === '') return;
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
+        if ($this->strictOptIn && !$this->hasStrictConsent()) {
+            $this->agg($day, 'pv', '');
+            $this->agg($day, 'pv', $path);
+            return;
+        }
         $per = 'd' . $day;
         $kD = $this->periodKey($per);
         $baseGet = $this->visitorBase($ip, $ua, []);
@@ -972,6 +1040,11 @@ final class CookielessTracker
         if ($ip === '') return;
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
+        if ($this->strictOptIn && !$this->hasStrictConsent()) {
+            $this->agg($day, 'pv', '');
+            $this->agg($day, 'pv', $path);
+            return;
+        }
         $per = 'd' . $day;
         $kD = $this->periodKey($per);
         $grp = $this->botGroup($ua, $hint);
@@ -1046,13 +1119,66 @@ final class CookielessTracker
     private function clientIp(): string
     {
         $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
-        if ($ip === '' || !filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+        $isTrusted = $ip === ''
+            || !filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)
+            || \in_array($ip, $this->trustedProxies, true);
+        if ($isTrusted) {
             foreach (['HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR'] as $h) {
-                $v = trim(explode(',', (string) ($_SERVER[$h] ?? ''))[0]);
-                if ($v !== '' && filter_var($v, FILTER_VALIDATE_IP)) return $v;
+                $raw = (string) ($_SERVER[$h] ?? '');
+                if ($raw === '') continue;
+                $firstValid = '';
+                foreach (explode(',', $raw) as $part) {
+                    $v = trim($part);
+                    if ($v === '' || !filter_var($v, FILTER_VALIDATE_IP)) continue;
+                    if ($firstValid === '') $firstValid = $v;
+                    if (filter_var($v, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return $v;
+                }
+                if ($firstValid !== '') return $firstValid;
             }
         }
         return $ip;
+    }
+
+    private function hitRateLimit(string $ip, string $type): bool
+    {
+        $limit = $type === 'optout' ? 12 : $this->rateLimitPerMin;
+        $bucket = $type === 'optout' ? 'opt' : 'hit';
+        $dir = rtrim(sys_get_temp_dir(), '/\\') . '/cl_rl';
+        if (!is_dir($dir)) @mkdir($dir, 0700, true);
+        if (!is_dir($dir)) return true;
+        $min = gmdate('YmdHi');
+        $file = $dir . '/' . substr(hash('sha256', __FILE__ . '|' . $min . '|' . $bucket . '|' . $ip), 0, 24) . '.cnt';
+        $fh = @fopen($file, 'c+');
+        if (!$fh) return true;
+        $ok = true;
+        try {
+            if (@flock($fh, LOCK_EX)) {
+                $n = (int) trim((string) stream_get_contents($fh));
+                if ($n >= $limit) {
+                    $ok = false;
+                } else {
+                    ftruncate($fh, 0);
+                    rewind($fh);
+                    fwrite($fh, (string) ($n + 1));
+                }
+                @flock($fh, LOCK_UN);
+            }
+        } finally {
+            fclose($fh);
+        }
+        if (random_int(1, 100) === 1) {
+            $cutoff = time() - 180;
+            foreach (glob($dir . '/*.cnt') ?: [] as $old) {
+                if ((@filemtime($old) ?: time()) < $cutoff) @unlink($old);
+            }
+        }
+        return $ok;
+    }
+
+    private function hasStrictConsent(): bool
+    {
+        $raw = (string) ($_COOKIE['site_consent'] ?? '');
+        return strpos($raw, 'yes|') === 0;
     }
 
     private function cleanPath(string $p): string
@@ -1060,7 +1186,8 @@ final class CookielessTracker
         if ($p === '' || $p[0] !== '/' || strpos($p, '//') === 0) return '';
         $p = rawurldecode(preg_replace('~[?#].*$~s', '', $p));
         $p = preg_replace('~[\x00-\x1F\x7F]~u', '', $p) ?? '';
-        if ($p === '' || !mb_check_encoding($p, 'UTF-8') || preg_match('~^/(admin|analytics/collect)~i', $p)) return '';
+        if ($p === '' || !mb_check_encoding($p, 'UTF-8') || preg_match('~^/(admin|analytics/collect|_c/collect)~i', $p)) return '';
+        if (preg_match('~\.(css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|env|git|sql|bak)$~i', $p)) return '';
         return \strlen($p) > 1 ? mb_substr(rtrim($p, '/'), 0, 190) : '/';
     }
 
@@ -1529,21 +1656,28 @@ function renderDestructionAct(array $sum, string $statsUrl, string $siteUrl, \Da
 
 function exportDestructionCsv(array $sum, string $siteUrl): string
 {
+    $csvSafe = static function ($v): string {
+        $s = (string) $v;
+        if ($s !== '' && preg_match('/^[=+\-@\t\r]/', $s)) {
+            return "'" . $s;
+        }
+        return $s;
+    };
     $out = fopen('php://temp', 'r+');
     fwrite($out, "\xEF\xBB\xBF");
     fputcsv($out, ['Дата и время', 'Оператор', 'ИСПДн', 'Категория субъектов', 'Категории ПДн', 'Причина / основание', 'Способ уничтожения', 'Удалено строк БД', 'Технические ID/ключи'], ';');
     foreach ($sum['destr_rows'] as $r) {
         $refs = \is_array($r['refs'] ?? null) ? implode(', ', $r['refs']) : '';
         fputcsv($out, [
-            (string) ($r['ts'] ?? ($r['ts_utc'] ?? '')),
-            (string) $sum['operator'],
-            (string) ($r['ispdn'] ?? $siteUrl),
-            (string) ($r['subject_category'] ?? ''),
-            (string) ($r['pdn_categories'] ?? ''),
-            (string) ($r['reason'] ?? ''),
-            (string) ($r['method'] ?? ''),
+            $csvSafe($r['ts'] ?? ($r['ts_utc'] ?? '')),
+            $csvSafe($sum['operator']),
+            $csvSafe($r['ispdn'] ?? $siteUrl),
+            $csvSafe($r['subject_category'] ?? ''),
+            $csvSafe($r['pdn_categories'] ?? ''),
+            $csvSafe($r['reason'] ?? ''),
+            $csvSafe($r['method'] ?? ''),
             (int) ($r['count'] ?? 0),
-            $refs,
+            $csvSafe($refs),
         ], ';');
     }
     rewind($out);
@@ -1672,9 +1806,9 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.47rem .
 1. **Сигнатуры возврата в PHP 8 (`: void` vs `: ?array`)**: при замене `return;` на `return null;` внутри `hit(): ?array` нельзя задеть соседние `: void` методы — `php -l` сразу упадёт на `A void function must not return a value`. Обязательно прогоняйте `php -l` на всех PHP-файлах.
 2. **Не отдавайте счётчик `deleted` в ответе браузеру**: при `optout` возвращайте клиенту только `{"ok": true, "code": "DEL-…"}`. Количество удалённых строк (`N строк БД`) остаётся только в закрытых логах/таблицах администратора.
 3. **Никакого `DEL-…` в хранилищах браузера**: убедитесь в DevTools → Application, что после отказа `document.cookie`, `localStorage` и `sessionStorage` пусты, а в `window.name` только флаг `consent=none|<версия>`.
-4. **Единственный `POST` при отказе**: убедитесь во вкладке Network, что нажатие `[data-consent="none"]` шлёт ровно 1 `POST /analytics/collect` (`fetch` из контроллера баннера выставляет `w.__optSent = 1`, отменяя 80-мс таймер сниппета).
+4. **Единственный `POST` при отказе и честная обработка сбоя**: убедитесь во вкладке Network, что нажатие `[data-consent="none"]` шлёт 1 `POST /_c/collect` (`fetch` из контроллера баннера выставляет `w.__optSent = 1`, отменяя 80-мс таймер сниппета), а при блокировке сети UI честно показывает ошибку и кнопку «Повторить отправку» вместо ложного подтверждения.
 5. **Отложенный `reload()`**: если ранее была загружена сторонняя метрика, не перезагружайте страницу сразу при клике «Отказаться от всех» — сначала дайте пользователю скопировать код `DEL-…`, и обновляйте страницу только по «Понятно и обновить» / `Escape`.
-6. **Не удаляйте `stat_key` текущего периода до полуночи**: ключи ротируются ровно по смене суток/недели/месяца (`NOT IN ($curD, $curW, $curM)`).
+6. **Не удаляйте `stat_key` текущего периода до полуночи**: ключи ротируются ровно по смене суток/недели/месяца (`NOT IN ($curD, $curW, $curM)`). Выносите `storage/logs` и `geo.dat` **выше `public_html`** и изолируйте `access.log` и БД внутри РФ (для ЕС/строгого `opt-in` включайте `strictOptIn: true`, `data-strict="1"` и `data-autohide="0"`).
 7. **Автосворачивание баннера через `sessionStorage`**: сворачивайте баннер без клика только на текущую вкладку (`sessionStorage`), без сохранения годовых cookie без явного действия.
 8. **Страничный кэш**: если используется full-page cache, встраивайте JS-сниппет даже при прогреве кэша ботами, а `header_remove('X-Powered-By')` и `Strict-Transport-Security: max-age=31536000` выставляйте до отдачи кэша.
 9. **Мобильные таблицы отчёта**: проверяйте отчёт на `390×844` — `th.n` должен переноситься, а длинный URL/punycode в первом столбце ломаться по слову/символу, не обрезая «Доля».

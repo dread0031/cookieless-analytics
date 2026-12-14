@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/../src/CookielessTracker.php';
 
-// Пример подключения PDO и маршрута POST /analytics/collect
+// Пример подключения PDO и маршрута POST /_c/collect
 $pdo = new \PDO(
     getenv('DB_DSN') ?: 'mysql:host=127.0.0.1;dbname=app;charset=utf8mb4',
     getenv('DB_USER') ?: 'app',
@@ -12,13 +12,21 @@ $pdo = new \PDO(
     [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]
 );
 
+// Важно для продакшена: выносите storage/logs и geo.dat за пределы public_html (web-root)!
+$storageDir = dirname(__DIR__, 2) . '/storage';
+
 $tracker = new CookielessTracker(
     db: $pdo,
     timezone: 'Europe/Moscow',
-    geoDatPath: __DIR__ . '/../geo.dat',
-    logBaseDir: __DIR__ . '/../logs',
+    geoDatPath: $storageDir . '/geo.dat',
+    logBaseDir: $storageDir . '/logs',
     homeCity: 'Москва',
-    homeTz: 'Europe/Moscow'
+    homeTz: 'Europe/Moscow',
+    regionCities: [],
+    keepMonths: 24,
+    trustedProxies: [],    // укажите IP балансировщика/CDN, если используется не-приватный прокси
+    strictOptIn: false,    // true = до согласия «yes» считаются только обезличенные pv (GDPR / строгий opt-in)
+    rateLimitPerMin: 60    // лимит POST-запросов в минуту с одного IP
 );
 
 // Передавайте true только для неавторизованных посетителей (гостей)

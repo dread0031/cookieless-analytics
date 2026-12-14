@@ -18,6 +18,9 @@ final class CookielessTracker
     private string $homeTz;
     private array $regionCities;
     private int $keepMonths;
+    private array $trustedProxies;
+    private bool $strictOptIn;
+    private int $rateLimitPerMin;
 
     public function __construct(
         \PDO $db,
@@ -27,7 +30,10 @@ final class CookielessTracker
         string $homeCity = 'Москва',
         string $homeTz = 'Europe/Moscow',
         array $regionCities = [],
-        int $keepMonths = 24
+        int $keepMonths = 24,
+        array $trustedProxies = [],
+        bool $strictOptIn = false,
+        int $rateLimitPerMin = 60
     ) {
         $this->db = $db;
         $this->isPg = stripos((string) $db->getAttribute(\PDO::ATTR_DRIVER_NAME), 'pgsql') !== false;
@@ -38,6 +44,9 @@ final class CookielessTracker
         $this->homeTz = $homeTz;
         $this->regionCities = $regionCities;
         $this->keepMonths = max(1, $keepMonths);
+        $this->trustedProxies = $trustedProxies;
+        $this->strictOptIn = $strictOptIn;
+        $this->rateLimitPerMin = max(10, $rateLimitPerMin);
     }
 
     public function trackServerGet(string $requestUri, bool $isHtmlGuest = true): void
@@ -63,7 +72,7 @@ final class CookielessTracker
         }
     }
 
-    /** Обработчик POST /analytics/collect. На optout отвечает 200 {"ok":true,"code":"DEL-..."}, иначе 204. */
+    /** Обработчик POST /_c/collect. На optout отвечает 200 {"ok":true,"code":"DEL-..."}, иначе 204. */
     public function handleCollect(bool $isGuestUser = true): void
     {
         $res = null;
@@ -110,12 +119,20 @@ final class CookielessTracker
             return null;
         }
         $ip = $this->clientIp();
-        if ($ip === '') {
+        if ($ip === '' || !$this->hitRateLimit($ip, $type)) {
+            return null;
+        }
+        if ($this->strictOptIn && $type !== 'optout' && $type !== 'bot' && !$this->hasStrictConsent()) {
             return null;
         }
 
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
+        if ($this->strictOptIn && !$this->hasStrictConsent()) {
+            $this->agg($day, 'pv', '');
+            $this->agg($day, 'pv', $path);
+            return;
+        }
         $per = 'd' . $day;
         $kD = $this->periodKey($per);
         $base = $this->visitorBase($ip, $ua, $in);
@@ -193,12 +210,14 @@ final class CookielessTracker
                 $this->agg($day, 'ext', $path);
             }
             $limits = ['lcp' => [2500, 4000, 60000], 'inp' => [200, 500, 30000], 'ttfb' => [800, 1800, 60000], 'cls' => [0.1, 0.25, 50]];
-            foreach ($limits as $m => [$good, $ni, $max]) {
-                $v = $in[$m] ?? null;
-                if (!is_numeric($v) || $v < 0 || $v > $max) continue;
-                $b = ((float) $v) <= $good ? 'g' : (((float) $v) <= $ni ? 'n' : 'p');
-                $this->agg($day, 'wv', $m . '|' . $dev . '|' . $b);
-                if ($b === 'p' && \in_array($m, ['lcp', 'inp'], true)) $this->agg($day, 'wvp', $m . '|' . $path);
+            if ($this->seen($this->hmac($kD, $base . '|wv|' . $path), $per)) {
+                foreach ($limits as $m => [$good, $ni, $max]) {
+                    $v = $in[$m] ?? null;
+                    if (!is_numeric($v) || $v < 0 || $v > $max) continue;
+                    $b = ((float) $v) <= $good ? 'g' : (((float) $v) <= $ni ? 'n' : 'p');
+                    $this->agg($day, 'wv', $m . '|' . $dev . '|' . $b);
+                    if ($b === 'p' && \in_array($m, ['lcp', 'inp'], true)) $this->agg($day, 'wvp', $m . '|' . $path);
+                }
             }
             return null;
         }
@@ -266,7 +285,7 @@ final class CookielessTracker
             if ($city !== '') $this->agg($day, 'geo', $city);
         }
         if ($zone !== '' && $this->seen($this->hmac($kD, $baseGet . '|zone'), $per)) $this->agg($day, 'zone', $zone);
-        if ($tzRaw !== '' && preg_match('~^[A-Za-z0-9_/+.-]{2,64}$~', $tzRaw) && $this->seen($this->hmac($kD, $baseGet . '|tz'), $per)) $this->agg($day, 'tz', $tzRaw);
+        if ($tzRaw !== '' && \strlen($tzRaw) <= 64 && preg_match('~^[A-Za-z0-9_/+.-]{2,64}$~', $tzRaw) && $this->seen($this->hmac($kD, $baseGet . '|tz'), $per)) $this->agg($day, 'tz', $tzRaw);
         [$scr, $dprL] = $this->screenInfo((int) ($in['sw'] ?? 0), (int) ($in['sh'] ?? 0), (float) ($in['dpr'] ?? 0));
         if ($this->seen($this->hmac($kD, $base . '|scr'), $per)) {
             if ($scr !== '') $this->agg($day, 'scr', $scr);
@@ -327,6 +346,11 @@ final class CookielessTracker
         if ($ip === '') return;
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
+        if ($this->strictOptIn && !$this->hasStrictConsent()) {
+            $this->agg($day, 'pv', '');
+            $this->agg($day, 'pv', $path);
+            return;
+        }
         $per = 'd' . $day;
         $kD = $this->periodKey($per);
         $baseGet = $this->visitorBase($ip, $ua, []);
@@ -427,6 +451,11 @@ final class CookielessTracker
         if ($ip === '') return;
         $now = new \DateTime('now', $this->tz);
         $day = $now->format('Y-m-d');
+        if ($this->strictOptIn && !$this->hasStrictConsent()) {
+            $this->agg($day, 'pv', '');
+            $this->agg($day, 'pv', $path);
+            return;
+        }
         $per = 'd' . $day;
         $kD = $this->periodKey($per);
         $grp = $this->botGroup($ua, $hint);
@@ -501,13 +530,66 @@ final class CookielessTracker
     private function clientIp(): string
     {
         $ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
-        if ($ip === '' || !filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+        $isTrusted = $ip === ''
+            || !filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)
+            || \in_array($ip, $this->trustedProxies, true);
+        if ($isTrusted) {
             foreach (['HTTP_X_REAL_IP', 'HTTP_X_FORWARDED_FOR'] as $h) {
-                $v = trim(explode(',', (string) ($_SERVER[$h] ?? ''))[0]);
-                if ($v !== '' && filter_var($v, FILTER_VALIDATE_IP)) return $v;
+                $raw = (string) ($_SERVER[$h] ?? '');
+                if ($raw === '') continue;
+                $firstValid = '';
+                foreach (explode(',', $raw) as $part) {
+                    $v = trim($part);
+                    if ($v === '' || !filter_var($v, FILTER_VALIDATE_IP)) continue;
+                    if ($firstValid === '') $firstValid = $v;
+                    if (filter_var($v, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) return $v;
+                }
+                if ($firstValid !== '') return $firstValid;
             }
         }
         return $ip;
+    }
+
+    private function hitRateLimit(string $ip, string $type): bool
+    {
+        $limit = $type === 'optout' ? 12 : $this->rateLimitPerMin;
+        $bucket = $type === 'optout' ? 'opt' : 'hit';
+        $dir = rtrim(sys_get_temp_dir(), '/\\') . '/cl_rl';
+        if (!is_dir($dir)) @mkdir($dir, 0700, true);
+        if (!is_dir($dir)) return true;
+        $min = gmdate('YmdHi');
+        $file = $dir . '/' . substr(hash('sha256', __FILE__ . '|' . $min . '|' . $bucket . '|' . $ip), 0, 24) . '.cnt';
+        $fh = @fopen($file, 'c+');
+        if (!$fh) return true;
+        $ok = true;
+        try {
+            if (@flock($fh, LOCK_EX)) {
+                $n = (int) trim((string) stream_get_contents($fh));
+                if ($n >= $limit) {
+                    $ok = false;
+                } else {
+                    ftruncate($fh, 0);
+                    rewind($fh);
+                    fwrite($fh, (string) ($n + 1));
+                }
+                @flock($fh, LOCK_UN);
+            }
+        } finally {
+            fclose($fh);
+        }
+        if (random_int(1, 100) === 1) {
+            $cutoff = time() - 180;
+            foreach (glob($dir . '/*.cnt') ?: [] as $old) {
+                if ((@filemtime($old) ?: time()) < $cutoff) @unlink($old);
+            }
+        }
+        return $ok;
+    }
+
+    private function hasStrictConsent(): bool
+    {
+        $raw = (string) ($_COOKIE['site_consent'] ?? '');
+        return strpos($raw, 'yes|') === 0;
     }
 
     private function cleanPath(string $p): string
@@ -515,7 +597,8 @@ final class CookielessTracker
         if ($p === '' || $p[0] !== '/' || strpos($p, '//') === 0) return '';
         $p = rawurldecode(preg_replace('~[?#].*$~s', '', $p));
         $p = preg_replace('~[\x00-\x1F\x7F]~u', '', $p) ?? '';
-        if ($p === '' || !mb_check_encoding($p, 'UTF-8') || preg_match('~^/(admin|analytics/collect)~i', $p)) return '';
+        if ($p === '' || !mb_check_encoding($p, 'UTF-8') || preg_match('~^/(admin|analytics/collect|_c/collect)~i', $p)) return '';
+        if (preg_match('~\.(css|js|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|env|git|sql|bak)$~i', $p)) return '';
         return \strlen($p) > 1 ? mb_substr(rtrim($p, '/'), 0, 190) : '/';
     }
 

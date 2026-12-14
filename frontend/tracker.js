@@ -1,6 +1,9 @@
 (function (d, w) {
   try {
     var cs = d.currentScript;
+    var cfg = d.querySelector("script[data-consent-cfg]");
+    var U = (cs && cs.getAttribute("data-collect")) || (cfg && cfg.getAttribute("data-collect")) || "/_c/collect";
+    var STRICT = (cs && cs.getAttribute("data-strict") === "1") || (cfg && cfg.getAttribute("data-strict") === "1");
     if (cs && cs.parentNode) cs.parentNode.removeChild(cs);
 
     function isOptedOut() {
@@ -12,8 +15,9 @@
       return false;
     }
     if (isOptedOut()) return;
+    if (STRICT && !(w.__getConsent && w.__getConsent() === "yes")) return;
 
-    var U = "/analytics/collect", SC = w.screen || {};
+    var SC = w.screen || {};
     var IS_404 = false; // поставьте true на шаблоне страницы 404
 
     function send(o) {
@@ -77,10 +81,13 @@
           w.__optSent = 1;
           try {
             var ob = JSON.stringify({ t: "optout", p: P, w: w.innerWidth || 0, sw: SC.width || 0, sh: SC.height || 0, dpr: Math.round((w.devicePixelRatio || 1) * 10) / 10 });
-            if (!navigator.sendBeacon || !navigator.sendBeacon(U, new Blob([ob], { type: "text/plain" }))) {
-              fetch(U, { method: "POST", body: ob, keepalive: true, credentials: "same-origin", headers: { "Content-Type": "text/plain" } });
+            if (w.fetch) {
+              fetch(U, { method: "POST", body: ob, keepalive: true, credentials: "same-origin", headers: { "Content-Type": "text/plain" } })
+                .then(function (r) { if (!r.ok) w.__optSent = 0; }, function () { w.__optSent = 0; });
+            } else if (!navigator.sendBeacon || !navigator.sendBeacon(U, new Blob([ob], { type: "text/plain" }))) {
+              w.__optSent = 0;
             }
-          } catch (er) {}
+          } catch (er) { w.__optSent = 0; }
         }, 80);
         return;
       }

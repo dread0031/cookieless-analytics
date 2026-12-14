@@ -1,6 +1,8 @@
 (function (d, w) {
   var S = d.currentScript || d.querySelector("script[data-consent-cfg]");
   var CV = (S && S.getAttribute("data-cv")) || "2026-01-01";
+  var COLLECT_URL = (S && S.getAttribute("data-collect")) || "/_c/collect";
+  var AUTO_HIDE = !S || S.getAttribute("data-autohide") !== "0";
   var CVB = CV + ".2", K = "site_consent", WN = "consent=none|", CA_SK = "site_ca_min", TTL = 365 * 864e5;
   var YML = false; // поставьте true, когда подключена сторонняя метрика (например, при выборе yes)
 
@@ -43,12 +45,12 @@
     // Здесь подключайте сторонние счётчики (если есть), только после выбора "yes"
   }
 
-  // Строго один POST optout: флаг w.__optSent подавляет 80мс-резервный вызов внутри сниппета
+  // Строго один POST optout: при ошибке сети/блокировке сбрасывает флаг и честно сообщает cb("", true)
   function sendOptOut(cb) {
     if (w.__optSent) return;
     w.__optSent = 1;
     try {
-      var u = "/analytics/collect", sc = w.screen || {};
+      var u = COLLECT_URL, sc = w.screen || {};
       var ob = JSON.stringify({
         t: "optout",
         p: w.location.pathname || "/",
@@ -59,13 +61,26 @@
       });
       if (w.fetch) {
         fetch(u, { method: "POST", body: ob, keepalive: true, credentials: "same-origin", headers: { "Content-Type": "text/plain" } })
-          .then(function (r) { return r.ok ? r.json() : null; })
-          .then(function (j) { cb && cb(j && j.code ? String(j.code) : ""); }, function () { cb && cb(""); });
+          .then(function (r) {
+            if (!r.ok) { w.__optSent = 0; return null; }
+            return r.json().catch(function () { return null; });
+          })
+          .then(function (j) {
+            if (j && j.ok && j.code) { cb && cb(String(j.code), false); }
+            else { w.__optSent = 0; cb && cb("", true); }
+          }, function () {
+            w.__optSent = 0;
+            cb && cb("", true);
+          });
         return;
       }
-      if (navigator.sendBeacon) navigator.sendBeacon(u, new Blob([ob], { type: "text/plain" }));
+      if (navigator.sendBeacon && navigator.sendBeacon(u, new Blob([ob], { type: "text/plain" }))) {
+        cb && cb("", false);
+        return;
+      }
     } catch (e) {}
-    cb && cb("");
+    w.__optSent = 0;
+    cb && cb("", true);
   }
 
   function syncUi(v) {
@@ -136,12 +151,12 @@
       c.appendChild(rcptEl);
     }
     rcptEl.innerHTML =
-      '<p><b>Отказ от всех cookie и связывания визита применён.</b> Записи браузера очищены, запрос на удаление связок отправлен на сервер.</p>' +
+      '<p id="consent-rcpt-status"><b>Отказ от всех cookie применён.</b> Записи браузера очищены, отправляем сигнал удаления связок на сервер…</p>' +
       '<div class="consent-rcpt-row"><span>Ключ сверки:</span><code class="consent-rcpt-code" id="consent-rcpt-code">формируется…</code><button type="button" class="btn sm" id="consent-rcpt-cp" disabled>Скопировать</button></div>' +
       '<p class="consent-rcpt-warn">Внимание: этот код <b>не сохраняется</b> в вашем браузере (ни в cookie, ни в хранилище). Скопируйте его сейчас, если он нужен для сверки по 152-ФЗ; после закрытия окна он пропадёт.</p>' +
-      '<div class="consent-rcpt-act"><button type="button" class="btn sm" id="consent-rcpt-done">' + (rcptReload ? "Понятно и обновить" : "Понятно") + "</button></div>";
+      '<div class="consent-rcpt-act"><button type="button" class="btn sm ghost" id="consent-rcpt-retry" hidden>Повторить отправку</button><button type="button" class="btn sm" id="consent-rcpt-done">' + (rcptReload ? "Понятно и обновить" : "Понятно") + "</button></div>";
     rcptEl.hidden = false; c.hidden = false;
-    var cp = d.getElementById("consent-rcpt-cp"), dn = d.getElementById("consent-rcpt-done");
+    var cp = d.getElementById("consent-rcpt-cp"), rt = d.getElementById("consent-rcpt-retry"), dn = d.getElementById("consent-rcpt-done");
     if (cp) cp.onclick = function () {
       var x = d.getElementById("consent-rcpt-code"); if (!x) return;
       var val = x.textContent;
@@ -149,18 +164,40 @@
       if (navigator.clipboard) navigator.clipboard.writeText(val).then(ok, function () {});
       else { var ta = d.createElement("textarea"); ta.value = val; d.body.appendChild(ta); ta.select(); try { d.execCommand("copy"); ok(); } catch (_) {} ta.remove(); }
     };
+    if (rt) rt.onclick = function () {
+      var st = d.getElementById("consent-rcpt-status"), el = d.getElementById("consent-rcpt-code");
+      rt.disabled = true;
+      if (st) st.innerHTML = "<b>Повторная отправка сигнала удаления на сервер…</b>";
+      if (el) el.textContent = "формируется…";
+      w.__optSent = 0;
+      sendOptOut(function (code, isErr) { rt.disabled = false; cSetRcptCode(code, isErr); });
+    };
     if (dn) { dn.onclick = cFinishRcpt; dn.focus(); }
   }
-  function cSetRcptCode(code) {
+  function cSetRcptCode(code, isErr) {
     if (!rcptEl) return;
-    var el = d.getElementById("consent-rcpt-code"), cp = d.getElementById("consent-rcpt-cp");
-    if (code) { if (el) el.textContent = code; if (cp) cp.disabled = false; }
-    else { if (el) el.textContent = "удаление выполнено без выдачи кода"; if (cp) cp.hidden = true; }
+    var st = d.getElementById("consent-rcpt-status"), el = d.getElementById("consent-rcpt-code"), cp = d.getElementById("consent-rcpt-cp"), rt = d.getElementById("consent-rcpt-retry");
+    if (code) {
+      if (st) st.innerHTML = "<b>Отказ от всех cookie и связывания визита применён.</b> Записи браузера очищены, связки визита удалены на сервере.";
+      if (el) el.textContent = code;
+      if (cp) { cp.hidden = false; cp.disabled = false; }
+      if (rt) rt.hidden = true;
+    } else if (isErr) {
+      if (st) st.innerHTML = "<b>Записи браузера очищены, но сервер не подтвердил удаление.</b> Возможен сбой сети или блокировка запроса расширением браузера.";
+      if (el) el.textContent = "нет ответа сервера";
+      if (cp) cp.hidden = true;
+      if (rt) rt.hidden = false;
+    } else {
+      if (st) st.innerHTML = "<b>Отказ от всех cookie и связывания визита применён.</b> Сигнал удаления отправлен на сервер.";
+      if (el) el.textContent = "отправлено (без ответа браузера)";
+      if (cp) cp.hidden = true;
+      if (rt) rt.hidden = true;
+    }
   }
 
   var cur = rc(); syncUi(cur);
   if (cur === "yes") loadThirdPartyMetrics();
-  else { if (cur === "none") dropAll(); if (!cur && !caMin() && c) { c.hidden = false; caStart(); } }
+  else { if (cur === "none") dropAll(); if (!cur && !caMin() && c) { c.hidden = false; if (AUTO_HIDE) caStart(); } }
 
   if (c) {
     c.addEventListener("mouseenter", function () { caHover = true; });

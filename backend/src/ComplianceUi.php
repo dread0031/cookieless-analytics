@@ -244,21 +244,28 @@ function renderDestructionAct(array $sum, string $statsUrl, string $siteUrl, \Da
 
 function exportDestructionCsv(array $sum, string $siteUrl): string
 {
+    $csvSafe = static function ($v): string {
+        $s = (string) $v;
+        if ($s !== '' && preg_match('/^[=+\-@\t\r]/', $s)) {
+            return "'" . $s;
+        }
+        return $s;
+    };
     $out = fopen('php://temp', 'r+');
     fwrite($out, "\xEF\xBB\xBF");
     fputcsv($out, ['Дата и время', 'Оператор', 'ИСПДн', 'Категория субъектов', 'Категории ПДн', 'Причина / основание', 'Способ уничтожения', 'Удалено строк БД', 'Технические ID/ключи'], ';');
     foreach ($sum['destr_rows'] as $r) {
         $refs = \is_array($r['refs'] ?? null) ? implode(', ', $r['refs']) : '';
         fputcsv($out, [
-            (string) ($r['ts'] ?? ($r['ts_utc'] ?? '')),
-            (string) $sum['operator'],
-            (string) ($r['ispdn'] ?? $siteUrl),
-            (string) ($r['subject_category'] ?? ''),
-            (string) ($r['pdn_categories'] ?? ''),
-            (string) ($r['reason'] ?? ''),
-            (string) ($r['method'] ?? ''),
+            $csvSafe($r['ts'] ?? ($r['ts_utc'] ?? '')),
+            $csvSafe($sum['operator']),
+            $csvSafe($r['ispdn'] ?? $siteUrl),
+            $csvSafe($r['subject_category'] ?? ''),
+            $csvSafe($r['pdn_categories'] ?? ''),
+            $csvSafe($r['reason'] ?? ''),
+            $csvSafe($r['method'] ?? ''),
             (int) ($r['count'] ?? 0),
-            $refs,
+            $csvSafe($refs),
         ], ';');
     }
     rewind($out);

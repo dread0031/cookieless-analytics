@@ -13,7 +13,8 @@ if (empty($_SESSION['is_admin'])) {
 }
 
 $tz = new \DateTimeZone('Europe/Moscow');
-$logDir = __DIR__ . '/../logs';
+// Должен указывать на тот же каталог logs вне public_html, что и в collect.php
+$logDir = dirname(__DIR__, 2) . '/storage/logs';
 $operator = 'ИП / ООО «Название оператора», ИНН 0000000000, адрес; e-mail: privacy@example.com';
 $siteUrl = 'https://example.com/';
 
