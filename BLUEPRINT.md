@@ -1962,6 +1962,18 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.47rem .
    ```
    Это гарантирует, что HTML-бейджи `<span class="anom-b">…</span>` рендерятся корректно, а любой пользовательский ввод (`utm_term`, URL, домены) остаётся строго экранированным.
 
+### 7.3. Разбивка по дням: реальные люди vs боты (`uv`/`pv` против `botu`/`bot`)
+
+Чтобы в отчёте за любой период было видно долю живых людей по дням отдельно от ботов и сканеров, достаточно одного группового запроса по `stat_agg`:
+
+```php
+// Люди (uv, pv) и боты (botu — уники/день, bot — всего запросов) по дням
+$dailyHum = $pdo->query("SELECT day, dim, SUM(n) FROM stat_agg WHERE day BETWEEN '$from' AND '$to' AND dim IN ('uv','pv') AND k = '' GROUP BY day, dim");
+$dailyBot = $pdo->query("SELECT day, dim, SUM(n) FROM stat_agg WHERE day BETWEEN '$from' AND '$to' AND dim IN ('botu','bot') GROUP BY day, dim");
+// Доля людей по дню d: ($uD + $bU) > 0 ? round(100 * $uD / ($uD + $bU)) . '%' : '—'
+```
+Эти цифры выводятся в подписях карточек «сегодня / вчера», в `<title>` каждого столбца дневного графика и в таблице `Дата | Люди | Просм. | Боты (уник.) | Запр. ботов | Доля людей`.
+
 ---
 
 ## 8. Чек-лист приёмки и типичные грабли (обязательно проверить после внедрения)
