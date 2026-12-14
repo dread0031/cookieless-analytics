@@ -242,6 +242,7 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
           })
           .then(function (j) {
             if (j && j.ok && j.code) { cb && cb(String(j.code), false); }
+            else if (j && j.ok && j.guest === false) { cb && cb("AUTH", false); }
             else { w.__optSent = 0; cb && cb("", true); }
           }, function () {
             w.__optSent = 0;
@@ -352,7 +353,12 @@ CREATE INDEX idx_stat_dp_per ON stat_dp (per);
   function cSetRcptCode(code, isErr) {
     if (!rcptEl) return;
     var st = d.getElementById("consent-rcpt-status"), el = d.getElementById("consent-rcpt-code"), cp = d.getElementById("consent-rcpt-cp"), rt = d.getElementById("consent-rcpt-retry");
-    if (code) {
+    if (code === "AUTH") {
+      if (st) st.innerHTML = "<b>Записи браузера очищены.</b> Для авторизованных пользователей счётчик не ведётся — связки визита на сервере не создавались.";
+      if (el) el.textContent = "не требуется (вы авторизованы)";
+      if (cp) cp.hidden = true;
+      if (rt) rt.hidden = true;
+    } else if (code) {
       if (st) st.innerHTML = "<b>Отказ от всех cookie и связывания визита применён.</b> Записи браузера очищены, связки визита удалены на сервере.";
       if (el) el.textContent = code;
       if (cp) { cp.hidden = false; cp.disabled = false; }
@@ -687,7 +693,7 @@ final class CookielessTracker
 
     private function hit(bool $isGuestUser): ?array
     {
-        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$isGuestUser) {
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
             return null;
         }
         $host = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
@@ -702,12 +708,15 @@ final class CookielessTracker
         if (!\is_array($in)) {
             return null;
         }
+        $type = (string) ($in['t'] ?? '');
+        if (!$isGuestUser) {
+            return $type === 'optout' ? ['ok' => true, 'guest' => false] : null;
+        }
         $path = $this->cleanPath((string) ($in['p'] ?? ''));
         if ($path === '') {
             return null;
         }
         $ua = (string) ($_SERVER['HTTP_USER_AGENT'] ?? '');
-        $type = (string) ($in['t'] ?? '');
 
         if ($type === 'bot' || $this->isBotRequest($ua) !== '') {
             $this->recordBot($ua, $path, $type === 'bot' ? (string) ($in['k'] ?? 'headless') : '');

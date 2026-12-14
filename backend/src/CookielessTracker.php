@@ -96,7 +96,7 @@ final class CookielessTracker
 
     private function hit(bool $isGuestUser): ?array
     {
-        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$isGuestUser) {
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
             return null;
         }
         $host = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
@@ -111,12 +111,15 @@ final class CookielessTracker
         if (!\is_array($in)) {
             return null;
         }
+        $type = (string) ($in['t'] ?? '');
+        if (!$isGuestUser) {
+            return $type === 'optout' ? ['ok' => true, 'guest' => false] : null;
+        }
         $path = $this->cleanPath((string) ($in['p'] ?? ''));
         if ($path === '') {
             return null;
         }
         $ua = (string) ($_SERVER['HTTP_USER_AGENT'] ?? '');
-        $type = (string) ($in['t'] ?? '');
 
         if ($type === 'bot' || $this->isBotRequest($ua) !== '') {
             $this->recordBot($ua, $path, $type === 'bot' ? (string) ($in['k'] ?? 'headless') : '');
